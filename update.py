@@ -221,7 +221,7 @@ def download_verified(doc, cache):
     return paths
 
 
-def run_update(installer, action, scopes, scheduled, interval, automatic=False):
+def run_update(installer, action, scopes, scheduled, interval):
     state = installer.state / "update-status.json"
     private_dir(installer.state)
     with installer.lock():
@@ -291,9 +291,6 @@ def run_update(installer, action, scopes, scheduled, interval, automatic=False):
         added = sorted(permissions.keys() - current.keys())
         if added:
             print("Release defines these additional scopes: " + ", ".join(added))
-        if automatic and (not installed or added or version_tuple(installed)[:2] != version_tuple(doc["version"])[:2]):
-            print("Manual approval required for this release.")
-            return False
         installer.install(dest, None, scopes, True, doc["version"], installed or "")
         atomic_write(state, json.dumps({"installed": doc["version"], "available": None,
                                        "checkedAt": int(time.time()), "failures": 0}).encode(), 0o600)
@@ -310,15 +307,21 @@ def main():
     update = commands.add_parser("update").add_subparsers(dest="action", required=True)
     check = update.add_parser("check")
     check.add_argument("--scheduled", action="store_true")
-    check.add_argument("--auto-apply", action="store_true", help="Apply eligible patch updates after a scheduled check")
     check.add_argument("--interval-hours", type=int, default=24, choices=range(1, 169), metavar="1–168")
     apply = update.add_parser("apply")
     apply.add_argument("--scope", action="append", default=[], choices=SCOPES)
     update.add_parser("rollback")
     update.add_parser("recover")
+    verify = commands.add_parser("verify-manifest", help="Verify a local manifest and Sigstore bundle")
+    verify.add_argument("manifest", type=Path)
+    verify.add_argument("bundle", type=Path)
     args = parser.parse_args()
-    if getattr(args, "auto_apply", False) and not args.scheduled:
-        parser.error("--auto-apply requires --scheduled")
+    if args.command == "verify-manifest":
+        try:
+            verify_manifest(args.manifest, args.bundle)
+        except SignatureError as error:
+            parser.exit(1, f"{error}\n")
+        return
     if args.command == "version":
         print(VERSION)
         return
@@ -342,13 +345,9 @@ def main():
             with installer.lock():
                 installer.recover()
         else:
-            status = installer.state / "update-status.json"
             interval = getattr(args, "interval_hours", 24) * 3600
             failed = run_update(installer, args.action, getattr(args, "scope", []),
                                 getattr(args, "scheduled", False), interval)
-            result = read_status(status)
-            if getattr(args, "auto_apply", False) and failed is False and result.get("available"):
-                run_update(installer, "apply", [], False, interval, automatic=True)
             if failed:
                 sys.exit(1)
     except (OSError, ValueError, KeyError, TypeError, BadZipFile, subprocess.SubprocessError) as error:

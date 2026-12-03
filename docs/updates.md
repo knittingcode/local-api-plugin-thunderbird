@@ -108,12 +108,10 @@ scheduled checks. Override the service's `ExecStart` to set
 results to the journal. The paired v0.3.0 extension shows a discovered version
 in options.
 
-After successful upgrade and rollback tests on the host, you can separately
-opt in to native patch installation by adding `--auto-apply` to the scheduled
-check command in a user service override. It only applies patch releases for
-an existing installation when they declare no new Local API scopes and pass the
-same verification as a manual update. New major/minor releases and fresh
-installs require a manual apply. XPI installation stays assisted.
+Scheduled checks download and verify assets. Native upgrades require an
+explicit `update apply`, and Thunderbird installs the XPI through Add-ons
+Manager. Revisit automatic installation after a published release passes a
+full upgrade and rollback test on the supported host.
 
 ## Trust and rollback
 
@@ -176,20 +174,59 @@ An approved Thunderbird Add-ons listing can also provide catalog updates.
 
 ## First approved release
 
-Verify Immutable Releases is enabled. Configure the `thunderbird-release`
-Actions environment with required reviewers, prevention of self-review where
-appropriate, and main-only deployments. Add `LOCAL_API_RELEASE_SETTINGS_READ_TOKEN`
-to that environment with Administration read on this repository. GitHub's
-settings endpoint requires this permission even for public repositories.
-Require the read-only CI check on main and enable private vulnerability reporting,
-secret scanning and push protection where available. Review these settings
-before enforcing rules on existing workflows.
+In the Thunderbird repository's **Settings → General**, enable **Immutable
+releases**. Under **Settings → Environments**, configure `thunderbird-release`
+with selected deployment branches restricted to `main`, required reviewers
+and prevention of self-review when a second reviewer is available. Disable
+administrator bypass of deployment protection rules. Set
+`LOCAL_API_RELEASE_SETTINGS_READ_TOKEN` as an environment secret using an
+existing fine-grained credential scoped to this repository with
+**Administration: Read** and the default **Metadata: Read**. GitHub requires
+Administration read for the settings endpoint. The workflow's built-in token
+handles release writes independently. Public clients use anonymous HTTPS.
 
-Run CI and verify the host and XPI with a disposable profile and synthetic
-messages. After owner approval, dispatch **Thunderbird plugin CI** on main
-with the intended stable version and `publish` enabled. The job checks
-immutability, records the source commit, signs and verifies the manifest,
-publishes the tested assets, and checks the resulting release state.
+Set the default workflow token to read-only and protect `main` with pull
+request review and the repository's CI status check. Require review of
+changes to the release workflow and packaging scripts. Enable private
+vulnerability reporting, secret scanning and push protection where available.
+
+From a maintainer shell with GitHub CLI access, dispatch the signing rehearsal
+after the candidate lands on main.
+
+```sh
+repo=knittingcode/local-api-plugin-thunderbird
+gh workflow run ci.yml -R "$repo" --ref main \
+  -f expected_version=0.3.0 -f sign=true -f publish=false
+```
+
+Inspect the completed run and download `thunderbird-signed-distribution`
+with `gh run download RUN_ID -R "$repo" -n thunderbird-signed-distribution`.
+In the download directory, use an independently installed Cosign to verify
+the signature, then check the artifact digests.
+
+```sh
+cosign verify-blob release-manifest.json --bundle release-manifest.sigstore.json \
+  --certificate-identity "https://github.com/$repo/.github/workflows/ci.yml@refs/heads/main" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+jq -er '.assets | to_entries[] | .value + "  " + .key' release-manifest.json |
+  sha256sum --check --strict
+sha256sum --check --strict SHA256SUMS
+```
+
+Compare `SOURCE_COMMIT` and the signed `sourceCommit` with the run's head SHA.
+Test the host and XPI with a disposable profile and synthetic messages.
+
+After owner approval, confirm main still points to the reviewed candidate and
+dispatch the release.
+
+```sh
+gh workflow run ci.yml -R "$repo" --ref main \
+  -f expected_version=0.3.0 -f publish=true
+```
+
+The signing job tests and signs the run's artifacts. The protected publish
+job verifies the signed candidate and immutability setting, rejects existing
+tags, publishes the assets, and checks the resulting release state.
 Investigate any failed job in Actions before retrying. If publication already
 succeeded, inspect the existing immutable release before taking further action.
 For a bad published version, use native rollback locally and issue a higher

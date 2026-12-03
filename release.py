@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
+import tomllib
 
 from bridge import VERSION
 from build import HOST, ROOT, archive_files, build
@@ -25,6 +26,7 @@ NATIVE_FILES = (HOST, "bundle/plugin.json", "bundle/openapi.json", "bundle/bin/t
 def release(destination, sdk, source_commit=None):
     if source_commit is not None and not re.fullmatch(r"[a-f0-9]{40}", source_commit):
         raise ValueError("Expected the full source commit SHA")
+    sdk_version = tomllib.loads((sdk / "pyproject.toml").read_text())["project"]["version"]
     destination.mkdir(mode=0o700, parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
@@ -46,9 +48,11 @@ def release(destination, sdk, source_commit=None):
     assets = {path.name: sha256(path.read_bytes()).hexdigest() for path in sorted(destination.iterdir())}
     manifest = {
         "schema": 1, "repository": REPOSITORY, "version": VERSION,
-        "engine": "0.1.0", "wire": "1.0", "bridge": 1,
+        "engine": "0.1.0", "sdk": sdk_version, "wire": "1.0", "bridge": 1,
         "thunderbirdMin": 140, "platform": "linux", "assets": assets,
     }
+    if source_commit is not None:
+        manifest["sourceCommit"] = source_commit
     (destination / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n")
     assets[MANIFEST] = sha256((destination / MANIFEST).read_bytes()).hexdigest()
     (destination / "SHA256SUMS").write_text("".join(f"{digest}  {name}\n" for name, digest in sorted(assets.items())))

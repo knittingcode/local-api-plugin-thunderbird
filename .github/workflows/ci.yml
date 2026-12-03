@@ -5,9 +5,13 @@ on:
   workflow_dispatch:
     inputs:
       expected_version:
-        description: Stable version to publish (for example 0.3.0)
+        description: Stable version to sign (for example 0.3.0)
         type: string
         required: false
+      sign:
+        description: Rehearse keyless signing and upload a signed Actions artifact
+        type: boolean
+        default: false
       publish:
         description: Publish the tested immutable release
         type: boolean
@@ -50,6 +54,7 @@ jobs:
           make lint test
           make integration ENGINE=../local-api/target/debug/local-api
           python3 release.py release-dist --sdk ../local-api-sdk --source-commit "$GITHUB_SHA"
+          test "$(../local-api/target/debug/local-api --version)" = "local-api $(jq -er .engine release-dist/release-manifest.json)"
           (cd release-dist && sha256sum --check --strict SHA256SUMS)
           python3 release.py "$RUNNER_TEMP/rebuild" --sdk ../local-api-sdk --source-commit "$GITHUB_SHA"
           diff -r release-dist "$RUNNER_TEMP/rebuild"
@@ -59,31 +64,21 @@ jobs:
           path: local-api-plugin-thunderbird/release-dist/
           if-no-files-found: error
 
-  publish:
-    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+  sign:
+    if: github.event_name == 'workflow_dispatch' && (inputs.sign || inputs.publish) && github.ref == 'refs/heads/main'
     needs: plugin
     runs-on: ubuntu-latest
-    environment: thunderbird-release
     permissions:
-      contents: write
+      contents: read
       id-token: write
-    concurrency: thunderbird-release
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: thunderbird-distribution
           path: distribution
-      - name: Require immutable releases
-        env:
-          GH_TOKEN: ${{ secrets.LOCAL_API_RELEASE_SETTINGS_READ_TOKEN }}
-        run: |
-          set -euo pipefail
-          gh api --header 'X-GitHub-Api-Version: 2026-03-10' "repos/$GITHUB_REPOSITORY/immutable-releases" |
-            jq -e '.enabled == true' >/dev/null
-      - uses: sigstore/cosign-installer@v4.1.3 # Immutable upstream release
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
       - working-directory: distribution
         env:
-          GH_TOKEN: ${{ github.token }}
           EXPECTED_VERSION: ${{ inputs.expected_version }}
         run: |
           set -euo pipefail
@@ -91,7 +86,8 @@ jobs:
           test "$(cat SOURCE_COMMIT)" = "$GITHUB_SHA"
           version=$(jq -er '.version | select(test("^(0|[1-9][0-9]{0,5})\\.(0|[1-9][0-9]{0,5})\\.(0|[1-9][0-9]{0,5})$"))' release-manifest.json)
           test "$version" = "$EXPECTED_VERSION"
-          jq -e --arg repo "$GITHUB_REPOSITORY" '.schema == 1 and .repository == $repo' release-manifest.json >/dev/null
+          jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" \
+            '.schema == 1 and .repository == $repo and .sourceCommit == $sha' release-manifest.json >/dev/null
           jq -er '
             .assets | to_entries[] |
             select(.key | test("^[A-Za-z0-9._-]+$")) |
@@ -102,9 +98,55 @@ jobs:
           diff -u asset-checksums manifest-checksums
           rm manifest-checksums asset-checksums
           cosign sign-blob release-manifest.json --bundle release-manifest.sigstore.json --yes
+          python3 -I local-api-thunderbird verify-manifest release-manifest.json release-manifest.sigstore.json
+          tampered="$RUNNER_TEMP/tampered-release-manifest.json"
+          jq '.version = "999.0.0"' release-manifest.json > "$tampered"
+          if python3 -I local-api-thunderbird verify-manifest "$tampered" release-manifest.sigstore.json; then
+            echo "Updater accepted a tampered release manifest" >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        with:
+          name: thunderbird-signed-distribution
+          path: distribution/
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    needs: sign
+    runs-on: ubuntu-latest
+    environment: thunderbird-release
+    permissions:
+      contents: write
+    concurrency: thunderbird-release
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: thunderbird-signed-distribution
+          path: distribution
+      - name: Require immutable releases
+        env:
+          GH_TOKEN: ${{ secrets.LOCAL_API_RELEASE_SETTINGS_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh api --header 'X-GitHub-Api-Version: 2026-03-10' "repos/$GITHUB_REPOSITORY/immutable-releases" |
+            jq -e '.enabled == true' >/dev/null
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - working-directory: distribution
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+        run: |
+          set -euo pipefail
           cosign verify-blob release-manifest.json --bundle release-manifest.sigstore.json \
             --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/ci.yml@refs/heads/main" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          version=$(jq -er --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" \
+            'select(.repository == $repo and .sourceCommit == $sha) | .version' release-manifest.json)
+          test "$version" = "$EXPECTED_VERSION"
+          sha256sum --check --strict SHA256SUMS
+          gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$version" |
+            jq -e --arg tag "refs/tags/v$version" 'all(.[]; .ref != $tag)' >/dev/null
           gh release create "v$version" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "Thunderbird v$version" --notes-file CHANGELOG.md --latest=false ./*
           gh release view "v$version" --repo "$GITHUB_REPOSITORY" --json isImmutable,isPrerelease,isDraft \
