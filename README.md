@@ -165,11 +165,28 @@ make diagnose
 and synthetic mail. It needs loopback TCP and Unix socket access. Builds
 use deterministic archive timestamps and depend on the SDK checkout,
 Python/zlib version, and native bridge paths. CI pins the SDK and engine
-revisions. To verify the real desktop integration after updating, use a
-disposable profile and synthetic messages. Check unread and recent via the
-HTTP endpoints and watch SSE while delivering a test message and toggling
-its read state. Then restart Thunderbird and check the existing bridge
-status and the saved options.
+revisions. To verify the real desktop integration after updating, use a disposable
+profile and synthetic messages. Run these commands in the desktop session.
+
+```sh
+auth_api() {
+  printf 'Authorization: Bearer %s\n' \
+    "$(cat "${XDG_CONFIG_HOME:-$HOME/.config}/local-api/read.token")" |
+    curl --noproxy '*' --silent --show-error --header @- "$@"
+}
+api_root=http://127.0.0.1:8765
+auth_api "$api_root/thunderbird/status"
+auth_api "$api_root/thunderbird/accounts"
+auth_api "$api_root/thunderbird/messages/unread?folders=true"
+auth_api "$api_root/thunderbird/messages/recent?limit=10"
+auth_api -N "$api_root/api/v1/events?topic=thunderbird%2Fmessage.received.v1"
+```
+
+With SSE open, deliver a synthetic message to a selected folder. Subscribe
+to `thunderbird%2Funread.changed.v1` or
+`thunderbird%2Fmessage.updated.v1` in another terminal, toggle the test
+message's read state, and confirm the unread endpoint updates. Restart
+Thunderbird, then check bridge status and the saved options again.
 
 ### Snap diagnosis and standalone verification
 
