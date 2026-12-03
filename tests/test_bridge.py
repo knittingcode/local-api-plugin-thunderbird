@@ -20,7 +20,7 @@ from adapter import relay
 from worker import Bridge, negotiate
 
 TOKEN = "a" * 64
-HELLO = {"type": "hello", "protocol": PROTOCOL, "extensionVersion": VERSION, "token": TOKEN}
+HELLO = {"type": "hello", "protocol": PROTOCOL, "extensionVersion": "0.1.0", "token": TOKEN}
 ACCOUNTS = [{"id": "account1", "type": "imap"}]
 
 
@@ -77,6 +77,7 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(negotiate(hello | {"protocol": invalid}, TOKEN), "incompatible")
         self.assertEqual(negotiate(hello | {"token": "b" * 64}, TOKEN), "unauthorized")
         self.assertEqual(negotiate(hello | {"adapterVersion": []}, TOKEN), "invalid_message")
+        self.assertEqual(negotiate(hello | {"adapterVersion": "0.3.0"}, TOKEN), "incompatible")
 
     def exchange(self, messages):
         worker, adapter = socket.socketpair()
@@ -106,7 +107,7 @@ class BridgeTests(unittest.TestCase):
             status = self.bridge.status(None, None).body
             self.assertEqual(status["connectionState"], "disconnected")
             self.assertFalse(status["thunderbirdAvailable"])
-            self.assertEqual(status["extensionVersion"], VERSION)
+            self.assertEqual(status["extensionVersion"], "0.1.0")
             self.assertEqual(status["adapterVersion"], VERSION)
             self.assertIsNotNone(status["lastSuccessfulSynchronization"])
             self.assertEqual(self.bridge.accounts(None, None).status, 503)
@@ -182,6 +183,10 @@ class BridgeTests(unittest.TestCase):
             path = Path(temp)
             out = path / "artifacts"
             build(out, sdk, path / "missing", path / "token")
+            reproducible = path / "second"
+            build(reproducible, sdk, path / "missing", path / "token")
+            for artifact in (HOST, "bundle/plugin.json", "bundle/bin/thunderbird", "local-api-thunderbird.xpi"):
+                self.assertEqual((out / artifact).read_bytes(), (reproducible / artifact).read_bytes())
             self.assertTrue(os.access(out / "bundle/bin/thunderbird", os.X_OK))
             with ZipFile(out / "local-api-thunderbird.xpi") as archive:
                 self.assertIn("manifest.json", archive.namelist())

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import socket
 import subprocess
 import sys
@@ -73,7 +74,8 @@ def run(binary, sdk, root):
     build(out, sdk, runtime / "bridge", token_file)
 
     approved = subprocess.run(
-        [binary, "plugins", "install", out / "bundle", "--alias", "--scope", "accounts.read"],
+        [binary, "plugins", "install", out / "bundle", "--alias", "--scope", "accounts.read",
+         "--scope", "mail.messages.read", "--scope", "mail.events.read"],
         env=env, check=True, capture_output=True, text=True,
     )
     assert "Approved and enabled thunderbird" in approved.stdout
@@ -109,13 +111,13 @@ def run(binary, sdk, root):
 
     def synchronize(adapter):
         assert exchange(adapter, {
-            "type": "hello", "protocol": PROTOCOL, "extensionVersion": VERSION, "token": TOKEN,
+            "type": "hello", "protocol": PROTOCOL, "extensionVersion": "0.1.0", "token": TOKEN,
         }) == {"type": "welcome", "protocol": PROTOCOL}
         assert exchange(adapter, {"type": "sync", "accounts": [ACCOUNT]}) == {
             "type": "synced", "available": True,
         }
         status = wait_for(lambda: status_is("connected"))
-        assert status["extensionVersion"] == status["adapterVersion"] == VERSION
+        assert status["extensionVersion"] == "0.1.0" and status["adapterVersion"] == VERSION
         assert status["thunderbirdAvailable"] and status["lastSuccessfulSynchronization"]
         assert get("/thunderbird/accounts") == (200, {"accounts": [ACCOUNT]})
         assert get("/api/v1/plugins/thunderbird/accounts") == (200, {"accounts": [ACCOUNT]})
@@ -149,11 +151,42 @@ def run(binary, sdk, root):
         assert get("/thunderbird/accounts") == (503, {"code": "accounts_unavailable"})
         with thunderbird() as adapter:
             synchronize(adapter)
+        with thunderbird() as adapter:
+            from tests.test_mail import snapshot
+            mail = snapshot()
+            mail["accounts"] = ["account1"]
+            assert exchange(adapter, {
+                "type": "hello", "protocol": PROTOCOL, "extensionVersion": VERSION, "token": TOKEN,
+            }) == {"type": "welcome", "protocol": PROTOCOL, "mail": 1}
+            assert exchange(adapter, {"type": "sync", "accounts": [ACCOUNT], "mail": mail})["mailAvailable"]
+            assert get("/thunderbird/messages/unread")[1]["total"] == 2
+            assert get("/thunderbird/messages/recent?limit=1")[1]["messages"] == mail["messages"]
+            assert get("/thunderbird/messages/id/" + mail["messages"][0]["id"])[0] == 200
+            assert get("/thunderbird/accounts/account1/folders")[0] == 403
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("GET", "/api/v1/events?topic=thunderbird%2Fmessage.received.v1",
+                             headers={"Authorization": f"Bearer {credential}"})
+                stream = conn.getresponse()
+                assert stream.status == 200
+                event = {key: mail["messages"][0][key]
+                         for key in ("id", "accountId", "folderId", "read", "starred")}
+                mail["events"] = [{"kind": "received", "message": event}]
+                assert exchange(adapter, {"type": "sync", "accounts": [ACCOUNT], "mail": mail})["mailAvailable"]
+                for _ in range(4):
+                    if b"event: thunderbird/message.received.v1" in stream.readline():
+                        payload = stream.readline().removeprefix(b"data: ")
+                        assert json.loads(payload) == event
+                        break
+                else:
+                    raise AssertionError("Expected message.received.v1 SSE event")
+            finally:
+                conn.close()
 
     print("Engine registration, HTTP contracts, engine restart and synthetic Thunderbird restart passed")
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="tb-e2e-") as directory:
-        run(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve() if len(sys.argv) > 2
+        run(Path(shutil.which(sys.argv[1]) or sys.argv[1]).resolve(), Path(sys.argv[2]).resolve() if len(sys.argv) > 2
             else ROOT.parent / "local-api-sdk", Path(directory))

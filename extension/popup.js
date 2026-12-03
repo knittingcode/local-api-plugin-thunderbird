@@ -25,5 +25,7 @@ document.querySelector("form").addEventListener("submit", (event) => {
   token.value = "";
 });
 
+document.querySelector("#options").addEventListener("click", () => void messenger.runtime.openOptionsPage());
+
 void update({ type: "status" });
 setInterval(() => void update({ type: "status" }), 1000);

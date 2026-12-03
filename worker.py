@@ -14,6 +14,10 @@ from threading import Lock, Thread
 
 from bridge import PROTOCOL, VERSION, error, receive, send, valid_accounts, valid_token, valid_version
 from local_api_sdk import DescriptorChannel, Response, run_worker
+from event_channel import EventChannel
+from mail_data import MailData, TOPICS, valid_mail
+
+SUPPORTED = {"0.1.0", VERSION}
 
 
 def negotiate(message, token):
@@ -27,17 +31,32 @@ def negotiate(message, token):
         return "invalid_message"
     if not valid_token(message["token"]) or not hmac.compare_digest(token, message["token"]):
         return "unauthorized"
+    if any(message[key] not in SUPPORTED for key in ("extensionVersion", "adapterVersion")):
+        return "incompatible"
     return None
 
 
 class Bridge:
-    def __init__(self):
+    def __init__(self, publish=lambda *_: None):
         self.lock = Lock()
         self.extension_version = None
         self.adapter_version = None
         self.state = "disconnected"
         self.last_sync = None
         self.snapshot = None
+        self.mail = MailData()
+        self.publish = publish
+
+    def transition(self, state):
+        if state != self.state:
+            self.state = state
+            self.publish("connection.changed.v1", {"connectionState": state})
+
+    def mail_handler(self, operation):
+        def read(request, publish):
+            with self.lock:
+                return self.mail.read(operation, request)
+        return read
 
     def status(self, request, publish):
         with self.lock:
@@ -67,28 +86,42 @@ class Bridge:
             with self.lock:
                 self.extension_version = hello["extensionVersion"]
                 self.adapter_version = hello["adapterVersion"]
-                self.state = "connecting"
-            send(peer, {"type": "welcome", "protocol": PROTOCOL})
+                self.transition("connecting")
+            mail_enabled = self.extension_version == self.adapter_version == VERSION
+            welcome = {"type": "welcome", "protocol": PROTOCOL}
+            if mail_enabled:
+                welcome["mail"] = 1
+            send(peer, welcome)
             while True:
                 message = receive(peer, 15)
-                if message.keys() != {"type", "accounts"} or message["type"] != "sync":
+                allowed = {"type", "accounts", "mail"} if mail_enabled else {"type", "accounts"}
+                if not {"type", "accounts"} <= message.keys() <= allowed or message["type"] != "sync":
                     send(peer, error("invalid_message"))
                     return
                 accounts = message["accounts"]
                 if accounts is not None and not valid_accounts(accounts):
                     send(peer, error("invalid_message"))
                     return
+                snapshot = message.get("mail")
+                if snapshot is not None and not valid_mail(snapshot, accounts):
+                    send(peer, error("invalid_message"))
+                    return
                 with self.lock:
                     self.snapshot = accounts
-                    self.state = "connected" if accounts is not None else "degraded"
+                    self.transition("connected" if accounts is not None else "degraded")
                     if accounts is not None:
                         self.last_sync = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
-                send(peer, {"type": "synced", "available": accounts is not None})
+                    self.mail.update(snapshot, self.last_sync, self.publish)
+                reply = {"type": "synced", "available": accounts is not None}
+                if "mail" in message:
+                    reply["mailAvailable"] = snapshot is not None and not snapshot["offline"]
+                send(peer, reply)
         finally:
             if authenticated:
                 with self.lock:
                     self.snapshot = None
-                    self.state = "disconnected"
+                    self.mail.clear()
+                    self.transition("disconnected")
 
     def serve_peer(self, peer, token):
         with peer:
@@ -121,7 +154,8 @@ class Bridge:
 def main():
     from settings import SOCKET, TOKEN_FILE
 
-    bridge = Bridge()
+    channel = EventChannel(DescriptorChannel())
+    bridge = Bridge(channel.publish)
     socket_path = Path(SOCKET)
     directory = socket_path.parent
     directory.mkdir(mode=0o700, exist_ok=True)
@@ -136,10 +170,14 @@ def main():
         try:
             listener.listen(2)
             Thread(target=bridge.listen, args=(listener, Path(TOKEN_FILE)), daemon=True).start()
+            channel.start()
             run_worker(
-                DescriptorChannel(), plugin_id="thunderbird", release=VERSION,
+                channel, plugin_id="thunderbird", release=VERSION,
                 contract_sha256=hashlib.sha256(contract).hexdigest(),
-                handlers={"status": bridge.status, "accounts": bridge.accounts},
+                handlers={"status": bridge.status, "accounts": bridge.accounts, **{
+                    name: bridge.mail_handler(name) for name in ("folders", "message", "recent", "unread")
+                }},
+                topics=TOPICS,
             )
         finally:
             socket_path.unlink(missing_ok=True)

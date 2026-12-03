@@ -24,9 +24,10 @@ def relay(source, output, connect):
             reply(response)
             if response.get("type") != "welcome":
                 return
+            allowed = {"type", "accounts", "mail"} if response.get("mail") == 1 else {"type", "accounts"}
             while True:
                 message = read_frame(lambda size, _: source.read(size), NATIVE)
-                if message.get("type") != "sync" or set(message) != {"type", "accounts"}:
+                if message.get("type") != "sync" or not {"type", "accounts"} <= message.keys() <= allowed:
                     reply(error("invalid_message"))
                     return
                 send(sock, message)

@@ -1,73 +1,175 @@
-# Local API Thunderbird plugin
+# Local API Thunderbird v0.2.0
 
-Phase 1 provides a Thunderbird MailExtension, a native stdio adapter and a
-supervised Local API worker. The only operations are authenticated
-`GET /thunderbird/status` and `GET /thunderbird/accounts`. Both require the
-approved plugin scope `accounts.read`.
+A read-only Thunderbird MailExtension, Native Messaging adapter, and
+supervised Local API worker. The plugin uses Manifest V2 and requires
+Thunderbird 140 or newer. It uses Local API engine v0.1.0 and SDK wire v1.0.
 
-## Install and verify on Linux
+## Upgrade in a desktop user session
 
-Run these commands from the plugin checkout in your desktop session. The
-installer needs Python 3.11+ and the SDK checkout beside this repository.
-The approval command uses your existing Local API installation.
+Run these commands from the plugin checkout with the SDK checkout next to it.
+The installer uses the same XDG directories as the running engine.
 
 ```sh
-snap list thunderbird
-snap connections thunderbird
-systemctl --user status local-api.service --no-pager
-busctl --user introspect org.freedesktop.portal.Desktop \
-  /org/freedesktop/portal/desktop org.freedesktop.portal.WebExtensions
-
-build_parent=$(mktemp -d)
-python3 install.py "$build_parent/artifacts"
-local-api plugins install "$build_parent/artifacts/bundle" --alias --scope accounts.read
-local-api plugins inspect thunderbird
+upgrade_root=$(mktemp -d)
+make upgrade DEST="$upgrade_root/artifacts"
+make upgrade DEST="$upgrade_root/artifacts" \
+  ARGS='--approve-native --scope mail.folders.read --scope mail.messages.read --scope mail.events.read'
+make diagnose
 ```
 
-The installer stages the worker and XPI, installs the native adapter and Gecko
-host manifest in your home directory, and preserves the existing bridge
-credential across installs. Wait for the worker's `state` to become `ready`.
+The first command builds and validates the package. The second explicitly
+approves native installation and the listed scopes. Omit any new scope you
+do not want to grant. Existing scopes and the alias setting carry forward.
+For a first installation, also grant `--scope accounts.read` if you want
+the account and status endpoints. The installer preserves a disabled
+worker's enabled state. The supervisor reloads the affected worker when
+its approval changes. No systemd service restart is needed.
 
-Use an empty disposable Thunderbird profile for the first check. Put the XPI
-somewhere the Snap can access using the desktop file chooser, for example in
-the Snap's common directory. Keep the profile directory for the restart check.
+In Thunderbird **Add-ons and Themes**, use the gear menu's **Install Add-on
+From File** to install `$upgrade_root/artifacts/local-api-thunderbird.xpi`
+over the existing add-on. Keep the existing add-on installed and accept
+the new `messagesRead` permission only if you want mail metadata access.
+If the Snap file picker cannot access the package, copy it into
+`$HOME/snap/thunderbird/common/` and select that copy. The stable extension
+ID keeps existing storage, including `bridgeToken`. In the extension's
+preferences, enable the accounts and folders you want to share, select
+the Unread and Recent columns, and save. Subjects and senders each require
+a separate opt-in. The options page shows bridge state and the last
+successful synchronization in the current extension session.
+
+The XPI is installed with Thunderbird's normal compatibility and permission
+checks. A local XPI does not configure a private update feed. Thunderbird
+supports a self-hosted update URL with an update manifest, but this plugin
+ships without one. Use the assisted file update for every release and
+retain Thunderbird's normal signature and policy settings. A temporarily
+loaded add-on must be loaded again after each restart.
+[Thunderbird file installation](https://support.mozilla.org/en-US/kb/installing-addon-thunderbird) ·
+[Thunderbird update URL validation](https://github.com/thunderbird/webext-linter/blob/main/assets/registry.yaml) ·
+[Thunderbird extension settings policies](https://thunderbird.github.io/policy-templates/policies/main/)
+
+For a first install, open the toolbar popup and pair using the local
+credential file at
+`${XDG_DATA_HOME:-$HOME/.local/share}/local-api-thunderbird/bridge-token`.
+Accept the desktop portal prompt if it appears. Keep the credential local.
+An already paired extension does not need this step.
+
+### Recovery and rollback
+
+`make rollback` restores the previous engine bundle and its scope approval,
+the native adapter and the host manifest. The same command can be retried
+after interruption. Running `make upgrade` again first recovers a pending
+native transaction. The engine retains the previous bundle by digest, so
+keep that bundle available while you need rollback. The live Thunderbird
+extension reconnects automatically. The v0.2.0 XPI can use the restored
+v0.1.0 native components for legacy status and accounts. Keep the XPI
+installed if you want to preserve its preferences. Reapprove scopes
+explicitly when upgrading again after a rollback.
+
+`make uninstall` disables the worker and removes the native adapter and
+manifest. Local API v0.1.0 retains the disabled approval and package.
+Remove the add-on in Thunderbird only if you also want to remove its
+Thunderbird-side settings.
+
+## HTTP and SSE
+
+The canonical base is `/api/v1/plugins/thunderbird`. The table shows paths
+under the optional `/thunderbird` alias. All calls use the existing Local API
+bearer token. The contract is version 1.1.0.
+
+| GET path | Scope | Output |
+| --- | --- | --- |
+| `/thunderbird/status` | `accounts.read` | Existing bridge status |
+| `/thunderbird/accounts` | `accounts.read` | Existing account IDs and types, available independently of mail opt-in |
+| `/thunderbird/accounts/{accountId}/folders` | `mail.folders.read` | Folder IDs, names, parent IDs, special use, enabled state and selected-folder unread counts for an opted-in account |
+| `/thunderbird/messages/unread?folders=true` | `mail.messages.read` | Total and per-account unread counts. The query flag adds a selected-folder breakdown |
+| `/thunderbird/messages/recent?limit=10` | `mail.messages.read` | Recent summaries, newest first by message date, subject to the configured cap and hard cap of 50 |
+| `/thunderbird/messages/id/{messageId}` | `mail.messages.read` | Metadata for a message in the current recent snapshot |
+
+The detail route uses the `id` segment because Local API wire 1.0's engine
+rejects an overlapping template beside the literal `unread` and `recent`
+routes. Details may return 404 for an event message outside the recent list.
+Mail endpoints return 503 until a mail snapshot is available. Folder counts
+for disabled folders are null. A null unread total means a complete count is
+unknown. Message summaries expose the Thunderbird Date header as `sentAt`.
+The Thunderbird MessageHeader API does not expose a server arrival
+timestamp, so `receivedAt` is null. `sender` is Thunderbird's formatted
+mailbox string when enabled.
+[Thunderbird accounts API](https://webextension-api.thunderbird.net/en/mv2/accounts.html) ·
+[Thunderbird folders API](https://webextension-api.thunderbird.net/en/mv2/folders.html) ·
+[Thunderbird messages API](https://webextension-api.thunderbird.net/en/mv2/messages.html)
+
+Subscribe to one topic per connection with
+`GET /api/v1/events?topic=thunderbird%2Fmessage.received.v1` and the
+`mail.events.read` scope. The other topic suffixes are
+`message.updated.v1`, `unread.changed.v1`, and `connection.changed.v1`.
+Thunderbird events drive message delivery and read and starred changes.
+Unread events report transitions between known folder counts. Message
+events contain IDs and flags. Connection events contain bridge state.
+Delivery is best effort, batched with the next heartbeat, and has no replay.
+A full queue can drop events. Reconnect and use the read endpoints to
+reconcile local state.
+
+### Privacy and freshness
+
+All accounts and folders start disabled for new mail features, including
+Trash, Junk, Drafts and Sent. Enabling an account exposes folder discovery
+to callers with folder scope. Sharing folder counts, recent messages,
+and message events requires enabling the folder. Subject and sender
+settings apply per account to both list and detail responses. Legacy
+`accounts.read` still exposes the same account IDs and types. The extension
+uses the existing `accountsRead`, `nativeMessaging`, and `storage`
+permissions plus `messagesRead`. It reads metadata through the official
+APIs and does not request mutation permissions.
+
+The extension maintains an in-memory cache. Counts come from Thunderbird's
+local folder state and are invalidated by folder and message changes or
+expire after 10 seconds. Recent queries are invalidated by mail changes,
+selection changes and folder changes, or refreshed after 30 seconds. A
+query examines the last 30 days of message dates and stops after 20 pages
+or 2.3 seconds. A synchronization budget of 4.5 seconds and a catalog cap
+of 200 folders bound background work. A recent or folder result is
+`partial` when a relevant cap or deadline prevents a complete snapshot.
+`local` means the data reflects a recent local Thunderbird snapshot.
+IMAP server-side freshness and per-account connectivity are unavailable
+through these APIs. `offline` indicates Thunderbird reports offline,
+`stale` indicates the worker snapshot is over 12 seconds old, and
+`updatedAt` is the worker's snapshot timestamp. A bridge disconnect
+clears the worker snapshot and queued extension events.
+
+Account IDs retain the legacy Thunderbird account identifier. Folder IDs
+are opaque hashes of Thunderbird folder identifiers. Rename or move
+operations may change the corresponding ID and require selecting the
+folder again. Message IDs are random UUIDs attached to bounded in-memory
+entries and may change after eviction, a move, an extension reload, or
+a Thunderbird restart. Lookups reflect the latest cached selection.
+
+### Compatibility
+
+| Component | v0.2.0 compatibility |
+| --- | --- |
+| MailExtension | Thunderbird 140+, stable ID `local-api-thunderbird@knittingcode` |
+| Native adapter and worker | Protocol 1. Legacy sync supports either v0.1.0 peer. Mail sync requires all three v0.2.0 components |
+| Worker bundle | Local API v0.1.0, protocol 1.0, manifest format 1 |
+| Settings and pairing | Private native credential is reused. Extension preferences live in the separate `mailSettingsV1` storage key |
+
+## Developer commands
 
 ```sh
-snap_test_root=$(mktemp -d "$HOME/snap/thunderbird/common/local-api-test.XXXXXX")
-mkdir "$snap_test_root/profile"
-cp "$build_parent/artifacts/local-api-thunderbird.xpi" "$snap_test_root/"
-snap run thunderbird -no-remote -profile "$snap_test_root/profile"
+make lint test
+make package DEST=dist
+make integration ENGINE=local-api
+make diagnose
 ```
 
-1. Dismiss account setup. In **Add-ons and Themes**, use the gear menu's
-   **Install Add-on From File** and select the copied XPI. For a temporary
-   test, use **Debug Add-ons → Load Temporary Add-on** and select the XPI.
-   A temporary add-on must be loaded again after a Thunderbird restart.
-   [Thunderbird XPI installation](https://support.mozilla.org/en-US/kb/installing-addon-thunderbird)
-   · [Temporary add-on installation](https://developer.thunderbird.net/add-ons/hello-world-add-on)
-2. Open **Local API Thunderbird** in the toolbar. Enter the credential from
-   `${XDG_DATA_HOME:-$HOME/.local/share}/local-api-thunderbird/bridge-token`
-   in the popup and click **Connect**. Accept the desktop portal prompt if
-   one appears. Keep the credential local.
-3. Run the authenticated requests below. Expect a connected status with both
-   versions and a synchronization timestamp, and an account array with only
-   `id` and `type` keys. An empty array is valid.
-4. Restart Local API with `systemctl --user restart local-api.service`.
-   Confirm that the popup reconnects and the timestamp advances. Close the
-   disposable Thunderbird instance and confirm status becomes disconnected
-   and accounts returns HTTP 503. Reopen the same disposable profile and
-   confirm it reconnects. A temporary install may also require entering the
-   bridge credential again.
-
-```sh
-auth_api() {
-  printf 'Authorization: Bearer %s\n' \
-    "$(cat "${XDG_CONFIG_HOME:-$HOME/.config}/local-api/read.token")" |
-    curl --noproxy '*' --silent --show-error --include --header @- "$@"
-}
-auth_api http://127.0.0.1:8765/thunderbird/status
-auth_api http://127.0.0.1:8765/thunderbird/accounts
-```
+`make integration` launches a separate engine using temporary XDG state
+and synthetic mail. It needs loopback TCP and Unix socket access. Builds
+use deterministic archive timestamps and depend on the SDK checkout,
+Python/zlib version, and native bridge paths. CI pins the SDK and engine
+revisions. To verify the real desktop integration after updating, use a
+disposable profile and synthetic messages. Check unread and recent via the
+HTTP endpoints and watch SSE while delivering a test message and toggling
+its read state. Then restart Thunderbird and check the existing bridge
+status and the saved options.
 
 ### Snap diagnosis and standalone verification
 

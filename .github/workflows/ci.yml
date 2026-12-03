@@ -29,9 +29,10 @@ jobs:
           path: local-api
           persist-credentials: false
       - working-directory: local-api
-        run: cargo +stable build --locked
+        run: |
+          cargo +stable build --locked
+          cargo +stable test --locked
       - working-directory: local-api-plugin-thunderbird
         run: |
-          PYTHONPATH=../local-api-sdk python3 -m unittest -v
-          node tests/background.test.cjs
-          PYTHONPATH=. python3 tests/e2e.py ../local-api/target/debug/local-api
+          make lint test
+          make integration ENGINE=../local-api/target/debug/local-api

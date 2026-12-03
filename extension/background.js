@@ -15,8 +15,13 @@ function startBridge(api) {
   let timeout;
   let nextSync;
   let backoff = 1000;
+  let lastSync = null;
+  let mailEnabled = false;
+  const mail = typeof createMailSync === "function" ? createMailSync(api) : null;
 
   function reset() {
+    mail?.disconnect();
+    mailEnabled = false;
     clearTimeout(retry);
     clearTimeout(timeout);
     clearTimeout(nextSync);
@@ -55,9 +60,15 @@ function startBridge(api) {
     } catch {
       // Keep the connection alive and mark the snapshot unavailable.
     }
-    if (port === current) {
-      send(current, { type: "sync", accounts });
+    const message = { type: "sync", accounts };
+    if (mailEnabled) {
+      try {
+        message.mail = accounts === null ? null : await mail.snapshot();
+      } catch {
+        message.mail = null;
+      }
     }
+    if (port === current) send(current, message);
   }
 
   function connect() {
@@ -90,13 +101,16 @@ function startBridge(api) {
           failed(message.code);
         } else if (!welcomed && message?.type === "welcome" && message.protocol === PROTOCOL) {
           welcomed = true;
+          mailEnabled = Boolean(mail && message.mail === 1);
+          if (mailEnabled) mail.connected();
           sync();
         } else if (awaitingSync && message?.type === "synced" && typeof message.available === "boolean") {
           awaitingSync = false;
           state = message.available ? "connected" : "degraded";
           detail = message.available ? "" : "account_snapshot_unavailable";
+          if (message.mailAvailable ?? message.available) lastSync = new Date().toISOString();
           backoff = 1000;
-          nextSync = setTimeout(sync, 4000);
+          nextSync = setTimeout(sync, 3000);
         } else {
           failed("invalid_message");
         }
@@ -113,7 +127,9 @@ function startBridge(api) {
     }
   }
 
-  const ready = api.storage.local.get("bridgeToken").then(({ bridgeToken }) => {
+  const ready = api.storage.local.get(mail ? ["bridgeToken", MAIL_KEY] : "bridgeToken").then(stored => {
+    const { bridgeToken } = stored;
+    if (mail) mail.configure(stored[MAIL_KEY]);
     token = bridgeToken;
     connect();
   }).catch(() => {
@@ -130,7 +146,13 @@ function startBridge(api) {
       backoff = 1000;
       connect();
     }
-    return { state, detail };
+    if (mail && message?.type === "mailSettingsChanged") {
+      const stored = await api.storage.local.get(MAIL_KEY);
+      reset();
+      mail.configure(stored[MAIL_KEY]);
+      connect();
+    }
+    return { state, detail, lastSync, mailEnabled };
   });
 }
 

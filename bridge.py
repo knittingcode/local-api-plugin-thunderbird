@@ -5,9 +5,9 @@ import re
 import struct
 from time import monotonic
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 PROTOCOL = 1
-LIMIT = 64 * 1024
+LIMIT = 256 * 1024
 NATIVE = struct.Struct("=I")
 LOCAL = struct.Struct("!I")
 ERRORS = {"incompatible", "unauthorized", "invalid_message", "worker_unavailable"}

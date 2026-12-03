@@ -7,13 +7,61 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
-import zipapp
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from bridge import VERSION
 
 ROOT = Path(__file__).resolve().parent
 HOST = "com.knittingcode.local_api_thunderbird"
+
+
+SCOPES = {
+    "accounts.read": "Read Thunderbird connection status and account summaries",
+    "mail.folders.read": "Read folder names and counts for opted-in accounts",
+    "mail.messages.read": "Read unread totals and opted-in message metadata",
+    "mail.events.read": "Subscribe to Thunderbird connection, unread, and message state events",
+}
+
+
+def archive_files(target, source, interpreter=None):
+    if interpreter:
+        target.write_bytes(f"#!{interpreter}\n".encode())
+    with ZipFile(target, "a" if interpreter else "w") as archive:
+        for path in sorted(source.rglob("*")):
+            if path.is_file():
+                info = ZipInfo(path.relative_to(source).as_posix())
+                info.external_attr = 0o644 << 16
+                archive.writestr(info, path.read_bytes(), compress_type=ZIP_DEFLATED)
+    if interpreter:
+        target.chmod(0o700)
+
+
+def validate_package(destination):
+    bundle = destination / "bundle"
+    manifest = json.loads((bundle / "plugin.json").read_bytes())
+    contract = bundle / "openapi.json"
+    if (manifest["release"] != VERSION or manifest["wireVersions"] != ["1.0"]
+            or hashlib.sha256(contract.read_bytes()).hexdigest() != manifest["contract"]["sha256"]):
+        raise ValueError("Invalid bundle manifest or contract digest")
+    for path in (destination / HOST, bundle / "bin/thunderbird",
+                 destination / "local-api-thunderbird.xpi"):
+        with ZipFile(path) as archive:
+            if archive.testzip() is not None:
+                raise ValueError(f"Corrupt archive: {path.name}")
+            if path.suffix == ".xpi":
+                extension = json.loads(archive.read("manifest.json"))
+                if (extension["version"] != VERSION or extension["manifest_version"] != 2
+                        or extension["browser_specific_settings"]["gecko"]["id"]
+                        != "local-api-thunderbird@knittingcode"
+                        or set(extension["permissions"]) != {"accountsRead", "messagesRead", "nativeMessaging", "storage"}):
+                    raise ValueError("Invalid extension manifest")
+                for name in (*extension["background"]["scripts"], extension["options_ui"]["page"],
+                             extension["browser_action"]["default_popup"]):
+                    archive.getinfo(name)
+            else:
+                archive.getinfo("__main__.py")
+                if path.parent == bundle / "bin" and archive.read("contract/openapi.json") != contract.read_bytes():
+                    raise ValueError("Worker contract does not match bundle")
 
 
 def build(destination, sdk, bridge_dir, token_file):
@@ -35,7 +83,7 @@ def build(destination, sdk, bridge_dir, token_file):
         "wireVersions": ["1.0"],
         "executable": "bin/thunderbird",
         "contract": {"path": "openapi.json", "sha256": hashlib.sha256(contract).hexdigest()},
-        "permissions": {"accounts.read": "Read Thunderbird connection status and account summaries"},
+        "permissions": SCOPES,
     }
     (bundle / "plugin.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
@@ -48,22 +96,23 @@ def build(destination, sdk, bridge_dir, token_file):
                 f"SOCKET = {str(socket_path)!r}\nTOKEN_FILE = {str(token_file)!r}\n"
             )
             if module == "worker":
+                for name in ("event_channel.py", "mail_data.py"):
+                    shutil.copyfile(ROOT / name, source / name)
                 shutil.copytree(sdk / "local_api_sdk", source / "local_api_sdk",
                                 ignore=shutil.ignore_patterns("__pycache__"))
                 resource = source / "contract"
                 resource.mkdir()
                 (resource / "__init__.py").touch()
                 (resource / "openapi.json").write_bytes(contract)
-            zipapp.create_archive(source, target, interpreter="/usr/bin/python3 -I",
-                                  main=f"{module}:main", compressed=True)
+            (source / "__main__.py").write_text(f"from {module} import main\nmain()\n")
+            archive_files(target, source, "/usr/bin/python3 -I")
 
     extension = ROOT / "extension"
     extension_manifest = json.loads((extension / "manifest.json").read_bytes())
     if extension_manifest["version"] != VERSION:
         raise ValueError("extension and plugin versions differ")
-    with ZipFile(destination / "local-api-thunderbird.xpi", "w", ZIP_DEFLATED) as archive:
-        for path in sorted(extension.iterdir()):
-            archive.write(path, path.name)
+    archive_files(destination / "local-api-thunderbird.xpi", extension)
+    validate_package(destination)
 
 
 def main():

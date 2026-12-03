@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Local API Thunderbird settings</title>
+  <style>
+    body { font: menu; max-width: 64rem; margin: 2rem auto; padding: 0 1rem; }
+    fieldset { margin: 1rem 0; }
+    table { text-align: left; width: 100%; }
+    th, td { padding: .25rem .5rem; }
+    td:not(:first-child) { width: 6rem; }
+  </style>
+</head>
+<body>
+  <h1>Local API Thunderbird settings</h1>
+  <p id="connection" role="status"></p>
+  <form>
+    <label>Maximum recent messages <input id="limit" type="number" min="1" max="50" required></label>
+    <div id="accounts"></div>
+    <button>Save settings</button>
+    <p id="result" role="status"></p>
+  </form>
+  <script src="mail.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>
