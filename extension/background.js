@@ -86,7 +86,8 @@ function startBridge(api) {
       port = current;
       let welcomed = false;
       let awaitingSync = false;
-      let awaitingCommand = false;
+      let awaitingResultAck = false;
+      let pendingResult;
       let commands = false;
       let collecting = false;
       let prepared;
@@ -96,6 +97,22 @@ function startBridge(api) {
           failed("native_host_disconnected");
         }
       });
+      function schedule(delay) {
+        clearTimeout(nextSync);
+        nextSync = setTimeout(() => {
+          if (port !== current) return;
+          if (!pendingResult) {
+            void sync();
+            return;
+          }
+          awaitingResultAck = true;
+          timeout = setTimeout(() => failed("command_acknowledgement_timeout"), 2500);
+          const result = pendingResult;
+          pendingResult = undefined;
+          send(current, result);
+        }, delay);
+      }
+
       async function sync() {
         awaitingSync = true;
         timeout = setTimeout(() => failed("synchronization_timeout"), 6500);
@@ -147,18 +164,17 @@ function startBridge(api) {
           backoff = 1000;
           if (!message.poll) availableVersion = message.availableVersion;
           if (commands && message.command) {
-            awaitingCommand = true;
             const { id } = message.command;
-            timeout = setTimeout(() => failed("command_timeout"), 2500);
             void mail.execute(message.command).then(result => {
-              if (port === current) send(current, { type: "commandResult", id, result });
+              if (port !== current) return;
+              pendingResult = { type: "commandResult", id, result };
+              if (!awaitingSync && !awaitingResultAck) schedule(0);
             });
-          } else {
-            nextSync = setTimeout(sync, commands ? 400 : 3000);
           }
-        } else if (awaitingCommand && message?.type === "commandAcknowledged") {
-          awaitingCommand = false;
-          nextSync = setTimeout(sync, 0);
+          schedule(pendingResult ? 0 : commands ? 400 : 3000);
+        } else if (awaitingResultAck && message?.type === "commandAcknowledged") {
+          awaitingResultAck = false;
+          schedule(0);
         } else {
           failed("invalid_message");
         }

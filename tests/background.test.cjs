@@ -11,7 +11,7 @@ function event() {
   };
 }
 
-function fixture() {
+function fixture(mail) {
   const timers = new Map();
   const ports = [];
   let nextId = 0;
@@ -44,6 +44,7 @@ function fixture() {
   };
   vm.runInNewContext(fs.readFileSync("extension/background.js", "utf8"), {
     messenger: api,
+    ...(mail ? { createMailSync: () => mail, MAIL_KEY: "mailSettingsV1", within: promise => promise } : {}),
     setTimeout(callback, ms) {
       timers.set(++nextId, { callback, ms });
       return nextId;
@@ -53,6 +54,11 @@ function fixture() {
   return {
     ports, timers,
     status: () => api.runtime.onMessage.emit({ type: "status" }),
+    tick(delay) {
+      const [id, timer] = [...timers.entries()].find(([, { ms }]) => ms === delay);
+      timers.delete(id);
+      timer.callback();
+    },
     reconnect() {
       const [id, timer] = [...timers.entries()].find(([, { ms }]) => ms >= 1000 && ms < 1250);
       timers.delete(id);
@@ -89,4 +95,33 @@ test("retries after worker failure and halts on incompatible negotiation", async
   bridge.ports[1].onMessage.emit({ type: "error", code: "incompatible" });
   assert.equal((await bridge.status()).detail, "incompatible");
   assert.equal(bridge.timers.size, 0);
+});
+
+test("polls during command execution and serializes the result with an outstanding reply", async () => {
+  let complete;
+  let executions = 0;
+  const bridge = fixture({
+    configure() {}, connected() {}, disconnect() {},
+    snapshot: async () => null,
+    execute() {
+      executions++;
+      return new Promise(resolve => { complete = resolve; });
+    },
+  });
+  await bridge.status();
+  const [port] = bridge.ports;
+  port.onMessage.emit({ type: "welcome", protocol: 1, mail: 1, commands: 1 });
+  port.onMessage.emit({ type: "synced", available: true, poll: true, command: { id: "synthetic" } });
+  bridge.tick(400);
+  assert.match(port.sent.at(-1).type, /^(poll|sync)$/);
+  complete("ok");
+  await bridge.status();
+  assert.match(port.sent.at(-1).type, /^(poll|sync)$/);
+  port.onMessage.emit({ type: "synced", available: true });
+  bridge.tick(0);
+  assert.deepEqual(port.sent.at(-1), { type: "commandResult", id: "synthetic", result: "ok" });
+  port.onMessage.emit({ type: "commandAcknowledged" });
+  bridge.tick(0);
+  assert.match(port.sent.at(-1).type, /^(poll|sync)$/);
+  assert.equal(executions, 1);
 });

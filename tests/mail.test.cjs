@@ -151,3 +151,22 @@ test("migration remaps exact folder paths and excludes credential fields", () =>
   context.backup = JSON.stringify(backup);
   assert.throws(() => vm.runInContext("parseMailBackup(backup)", context), /invalid_folder/);
 });
+
+test("expired commands and expired preflight never invoke Thunderbird actions", async () => {
+  const { mail, api, msg } = fixture();
+  mail.configure(config);
+  mail.connected();
+  const messageId = (await mail.snapshot()).messages[0].id;
+  let lookups = 0;
+  let actions = 0;
+  api.messages.get = async () => { lookups++; return msg(3); };
+  api.messageDisplay = { open: async () => { actions++; } };
+  api.messages.update = async () => { actions++; };
+  assert.equal(await mail.execute({ operation: "open", messageId, expiresAt: Date.now() - 10 }),
+    "mail_unavailable");
+  assert.equal(lookups, 0);
+  api.permissions = { contains: () => new Promise(resolve => setTimeout(() => resolve(true), 75)) };
+  assert.equal(await mail.execute({ operation: "mark_read", messageId, expiresAt: Date.now() + 20 }),
+    "mail_unavailable");
+  assert.equal(actions, 0);
+});

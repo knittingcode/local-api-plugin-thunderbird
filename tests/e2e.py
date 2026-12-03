@@ -67,6 +67,8 @@ def run(binary, sdk, root):
         "XDG_CONFIG_HOME": str(root / "config"),
         "XDG_DATA_HOME": str(root / "data"),
         "XDG_RUNTIME_DIR": str(runtime),
+        # Exercise the actual engine deadline below the old worker dispatch threshold.
+        "LOCAL_API_TIMEOUT_MS": os.environ.get("LOCAL_API_TIMEOUT_MS", "2000"),
     }
     out = root / "artifacts"
     token_file = root / "token"
@@ -162,22 +164,34 @@ def run(binary, sdk, root):
             assert exchange(adapter, {
                 "type": "hello", "protocol": PROTOCOL, "extensionVersion": VERSION, "token": TOKEN,
             }) == {"type": "welcome", "protocol": PROTOCOL, "mail": 1, "commands": 1}
+            path = "/thunderbird/messages/" + mail["messages"][0]["id"]
+            assert get(path + "/open", method="POST", grant=write_credential) == (503, {"code": "mail_unavailable"})
             assert exchange(adapter, {"type": "sync", "accounts": [ACCOUNT], "mail": mail})["mailAvailable"]
             assert get("/thunderbird/messages/unread")[1]["total"] == 2
             assert get("/thunderbird/messages/recent?limit=1")[1]["messages"] == mail["messages"]
             assert get("/thunderbird/messages/id/" + mail["messages"][0]["id"])[0] == 200
             assert get("/thunderbird/accounts/account1/folders")[0] == 403
-            path = "/thunderbird/messages/" + mail["messages"][0]["id"]
             assert get(path + "/open", method="POST")[0] == 403
+            assert get("/thunderbird/messages/00000000-0000-0000-0000-000000000000/open",
+                       method="POST", grant=write_credential)[0] == 404
             with ThreadPoolExecutor(max_workers=1) as pool:
+                response = pool.submit(get, path + "/open", True, "POST", write_credential)
+                expired = wait_for(lambda: exchange(adapter, {"type": "poll"}).get("command"))
+                assert response.result() == (503, {"code": "mail_unavailable"})
+                assert "command" not in exchange(adapter, {"type": "poll"})
+                assert exchange(adapter, {"type": "commandResult", "id": expired["id"], "result": "ok"}) == {
+                    "type": "commandAcknowledged",
+                }
                 for route, operation, result, status in (
                     ("open", "open", "ok", 204),
                     ("mark-read", "mark_read", "permission_required", 403),
+                    ("mark-read", "mark_read", "ok", 204),
                     ("mark-unread", "mark_unread", "ok", 204),
                 ):
                     response = pool.submit(get, path + "/" + route, True, "POST", write_credential)
                     command = wait_for(lambda: exchange(adapter, {"type": "poll"}).get("command"))
                     assert command["operation"] == operation
+                    assert command["expiresAt"] > 0
                     assert exchange(adapter, {"type": "commandResult", "id": command["id"],
                                               "result": result}) == {"type": "commandAcknowledged"}
                     assert response.result()[0] == status

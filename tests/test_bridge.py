@@ -152,50 +152,107 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(read(output), {"type": "welcome", "protocol": 1, "mail": 1})
         self.assertEqual(read(output), {"type": "synced", "available": True})
 
-    def test_commands_round_trip_and_reject_unlisted_ids(self):
+    def test_commands_under_short_budget_and_after_reconnect(self):
         from bridge import receive, send
         from tests.test_mail import snapshot
 
         mail = snapshot()
-        self.bridge.commands = {}
-        self.bridge.mail.update(mail, "now", lambda *_: None)
-        request = SimpleNamespace(path={"messageId": "a" * 36}, deadline=monotonic() + 5, cancelled=Event())
-        handler = self.bridge.command_handler("open")
-        self.assertEqual(handler(request, None).status, 404)
-        request.path["messageId"] = mail["messages"][0]["id"]
-        worker, adapter = socket.socketpair()
-        def serve():
-            with Stream(worker) as peer:
-                try:
-                    self.bridge.session(peer, TOKEN)
-                except EOFError:
-                    pass
+        summaries = [{"id": account, "type": "imap"} for account in mail["accounts"]]
+        message_id = mail["messages"][0]["id"]
+        request = SimpleNamespace(path={"messageId": message_id}, deadline=monotonic() + 2, cancelled=Event())
+        self.assertEqual(self.bridge.command_handler("open")(request, None).status, 503)
 
-        session = Thread(target=serve, daemon=True)
-        session.start()
-        with Stream(adapter) as peer:
-            send(peer, HELLO | {"extensionVersion": VERSION, "adapterVersion": VERSION})
-            self.assertEqual(receive(peer, 1)["commands"], 1)
-            summaries = [{"id": account, "type": "imap"} for account in mail["accounts"]]
-            send(peer, {"type": "sync", "accounts": summaries, "mail": mail})
-            self.assertTrue(receive(peer, 1)["available"])
-            for result, status in (("ok", 204), ("permission_required", 403), ("not_found", 404)):
-                replies = []
-                thread = Thread(target=lambda: replies.append(handler(request, None)), daemon=True)
-                thread.start()
-                for _ in range(20):
-                    send(peer, {"type": "poll"})
-                    answer = receive(peer, 1)
-                    if "command" in answer:
+        def start_command(operation, budget=1.9):
+            request = SimpleNamespace(path={"messageId": message_id}, deadline=monotonic() + budget,
+                                      cancelled=Event())
+            replies = []
+            handler = self.bridge.command_handler(operation)
+            thread = Thread(target=lambda: replies.append(handler(request, None)), daemon=True)
+            thread.start()
+            for _ in range(100):
+                with self.bridge.lock:
+                    if self.bridge.commands:
                         break
-                    sleep(0.01)
-                command = answer["command"]
-                self.assertEqual(command["messageId"], request.path["messageId"])
-                send(peer, {"type": "commandResult", "id": command["id"], "result": result})
-                self.assertEqual(receive(peer, 1), {"type": "commandAcknowledged"})
-                thread.join(1)
-                self.assertEqual(replies[0].status, status)
-        session.join(1)
+                sleep(0.001)
+            else:
+                self.fail("command did not enter the queue")
+            return request, thread, replies
+
+        def status(call, expected):
+            _, thread, replies = call
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(replies[0].status, expected)
+
+        for attempt in range(2):
+            worker, adapter = socket.socketpair()
+
+            def serve():
+                with Stream(worker) as peer:
+                    try:
+                        self.bridge.session(peer, TOKEN)
+                    except EOFError:
+                        pass
+
+            session = Thread(target=serve, daemon=True)
+            session.start()
+            with Stream(adapter) as peer:
+                def exchange(message):
+                    send(peer, message)
+                    return receive(peer, 1)
+
+                def finish(command, result):
+                    self.assertEqual(exchange({"type": "commandResult", "id": command["id"], "result": result}),
+                                     {"type": "commandAcknowledged"})
+
+                poll = {"type": "poll"}
+                self.assertEqual(exchange(HELLO | {"extensionVersion": VERSION, "adapterVersion": VERSION})["commands"], 1)
+                self.assertTrue(exchange({"type": "sync", "accounts": summaries, "mail": mail})["available"])
+                missing = SimpleNamespace(path={"messageId": str(uuid4())}, deadline=request.deadline,
+                                          cancelled=Event())
+                self.assertEqual(self.bridge.command_handler("open")(missing, None).status, 404)
+                for operation, result, expected in (("open", "ok", 204), ("mark_read", "ok", 204),
+                                                     ("mark_unread", "ok", 204),
+                                                     ("mark_read", "permission_required", 403)):
+                    call = start_command(operation)
+                    command = exchange(poll)["command"]
+                    self.assertEqual(command["messageId"], message_id)
+                    self.assertEqual(command["operation"], operation)
+                    self.assertIn("expiresAt", command)
+                    self.assertNotIn("command", exchange(poll))
+                    finish(command, result)
+                    status(call, expected)
+
+                call = start_command("open", budget=0.25)
+                status(call, 503)
+                self.assertNotIn("command", exchange(poll))
+
+                call = start_command("open")
+                call[0].cancelled.set()
+                status(call, 503)
+                self.assertNotIn("command", exchange(poll))
+
+                call = start_command("open", budget=0.35)
+                late = exchange(poll)["command"]
+                status(call, 503)
+                self.assertNotIn("command", exchange(poll))
+                self.assertEqual(self.bridge.command_handler("open")(request, None).status, 503)
+                finish(late, "ok")
+
+                call = start_command("mark_read")
+                cancelled = exchange(poll)["command"]
+                call[0].cancelled.set()
+                status(call, 503)
+                self.assertNotIn("command", exchange(poll))
+                finish(cancelled, "ok")
+
+                if attempt == 0:
+                    interrupted = start_command("open")
+                    self.assertIn("command", exchange(poll))
+            session.join(2)
+            self.assertFalse(session.is_alive())
+            if attempt == 0:
+                status(interrupted, 503)
 
     def test_connection_failure(self):
         def connect():

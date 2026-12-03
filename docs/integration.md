@@ -59,9 +59,13 @@ adds the `/thunderbird` alias when approved by the operator.
 The version-1 welcome includes `mail: 1` when all components support
 mail snapshots. When the three v0.3.0 components negotiate `commands: 1`,
 the extension polls independently of the snapshot collector. The worker
-dispatches one deadline-bound command at a time and waits for its result.
-The extension checks the ID, folder, and optional write permission again
-before it acts. A disconnect discards undispatched commands. The optional `mail` field of `sync` carries a validated account,
+dispatches one command at a time using the remaining engine request budget.
+The extension keeps polling while it handles the command, and checks its
+expiration, ID, folder, and optional write permission before acting.
+The worker ignores late results and never resends a dispatched command.
+A disconnect discards pending commands. If Thunderbird already started an
+action when the caller timed out, it can still complete; refresh the current
+message state before retrying. The optional `mail` field of `sync` carries a validated account,
 folder, message and event snapshot. The nullable field marks an unavailable
 snapshot. The adapter forwards it only after negotiating this capability.
 v0.1.0 components continue to exchange the original account-only frames.

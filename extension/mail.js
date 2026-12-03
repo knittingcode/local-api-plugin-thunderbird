@@ -250,24 +250,26 @@ function createMailSync(api) {
       const target = targets.get(command.messageId);
       if (!target || !accepting) return "not_found";
       const lease = eventGeneration;
-      const deadline = Date.now() + 1800;
+      const deadline = Math.min(Date.now() + 1800, command.expiresAt ?? Infinity);
+      if (Date.now() >= deadline) return "mail_unavailable";
       let message;
       try {
         message = await within(api.messages.get(target.id), deadline);
       } catch {
-        return "not_found";
+        return Date.now() >= deadline ? "mail_unavailable" : "not_found";
       }
       const current = () => accepting && lease === eventGeneration && targets.get(command.messageId) === target
         && message?.folder?.id === target.folder.id && message.folder.accountId === target.folder.accountId
         && selection(settings, message.folder)?.recent;
+      if (Date.now() >= deadline) return "mail_unavailable";
       if (!current()) return "not_found";
       try {
         if (command.operation === "open") {
           await within(api.messageDisplay.open({ messageId: message.id, location: "tab", active: true }), deadline);
         } else if (["mark_read", "mark_unread"].includes(command.operation)) {
-          if (!await within(api.permissions.contains({ permissions: ["messagesUpdate"] }), deadline)) {
-            return "permission_required";
-          }
+          const granted = await within(api.permissions.contains({ permissions: ["messagesUpdate"] }), deadline);
+          if (Date.now() >= deadline) return "mail_unavailable";
+          if (!granted) return "permission_required";
           if (!current()) return "not_found";
           const read = command.operation === "mark_read";
           if (message.read !== read) await within(api.messages.update(message.id, { read }), deadline);
@@ -276,7 +278,7 @@ function createMailSync(api) {
         } else {
           return "mail_unavailable";
         }
-        return "ok";
+        return Date.now() < deadline ? "ok" : "mail_unavailable";
       } catch {
         return "mail_unavailable";
       }

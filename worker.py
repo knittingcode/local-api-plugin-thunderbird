@@ -12,7 +12,7 @@ from pathlib import Path
 import socket
 import stat
 import struct
-from time import monotonic
+from time import monotonic, time
 from threading import Event, Lock, Thread
 from uuid import uuid4
 
@@ -84,22 +84,27 @@ class Bridge:
                         "deadline": min(request.deadline - 0.1, monotonic() + 3.5),
                         "cancelled": request.cancelled}
                 self.commands[key] = task
-            done.wait(max(0, task["deadline"] - monotonic()))
+            while not request.cancelled.is_set():
+                remaining = task["deadline"] - monotonic()
+                if remaining <= 0 or done.wait(min(remaining, 0.05)):
+                    break
             with self.lock:
-                if self.commands is not None:
+                # A dispatched operation owns the slot until its result or disconnect,
+                # even if the HTTP caller has stopped waiting.
+                if self.commands is not None and not task["sent"]:
                     self.commands.pop(key, None)
-                result = task["result"]
+                result = task["result"] if not request.cancelled.is_set() else "mail_unavailable"
             return Response(204) if result == "ok" else Response(COMMAND_STATUS[result], {"code": result})
         return execute
 
     def append_command(self, reply):
         with self.lock:
             task = next(iter(self.commands.values()), None)
-            if (task and not task["sent"] and not task["cancelled"].is_set()
-                    and monotonic() + 2 < task["deadline"]
-                    and self.mail.snapshot and self.mail.freshness() == "local"):
-                task["sent"] = True
-                reply["command"] = task["command"]
+            if task and not task["sent"] and not task["cancelled"].is_set():
+                remaining = task["deadline"] - monotonic()
+                if remaining > 0 and self.mail.snapshot and self.mail.freshness() == "local":
+                    task["sent"] = True
+                    reply["command"] = {**task["command"], "expiresAt": int((time() + remaining) * 1000)}
 
     def available_version(self):
         if self.update_status is not None:
@@ -165,7 +170,9 @@ class Bridge:
                     with self.lock:
                         task = self.commands.get(key)
                         if task and task["sent"]:
-                            task["result"] = result
+                            if monotonic() < task["deadline"] and not task["cancelled"].is_set():
+                                task["result"] = result
+                            self.commands.pop(key)
                             task["done"].set()
                     send(peer, {"type": "commandAcknowledged"})
                     continue
