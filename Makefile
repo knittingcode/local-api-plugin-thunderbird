@@ -15,7 +15,7 @@ test:
 	for script in tests/*.test.cjs; do node "$$script" || exit; done
 
 integration:
-	PYTHONPATH=. $(PYTHON) tests/e2e.py "$(ENGINE)" "$(SDK)"
+	PYTHONPATH=".:$(SDK)" $(PYTHON) tests/e2e.py "$(ENGINE)" "$(SDK)"
 
 lint:
 	$(PYTHON) -m compileall -q *.py tests

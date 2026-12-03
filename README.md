@@ -265,10 +265,9 @@ mkdir "$standalone_test_root/profile"
 ## Automated tests
 
 ```sh
-PYTHONPATH=../local-api-sdk python3 -m unittest -v
-node tests/background.test.cjs
+make lint test
 cargo build --locked --manifest-path ../local-api/Cargo.toml
-PYTHONPATH=. python3 tests/e2e.py ../local-api/target/debug/local-api
+make integration ENGINE=../local-api/target/debug/local-api
 ```
 
 The HTTP integration test launches a separate engine using disposable XDG
