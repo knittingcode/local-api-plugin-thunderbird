@@ -1,0 +1,150 @@
+{
+  "openapi": "3.1.0",
+  "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
+  "info": {
+    "title": "Thunderbird",
+    "version": "1.0.0"
+  },
+  "servers": [
+    {
+      "url": "/"
+    }
+  ],
+  "paths": {
+    "/status": {
+      "get": {
+        "operationId": "status",
+        "x-local-api-scope": "accounts.read",
+        "responses": {
+          "200": {
+            "description": "Bridge status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "extensionVersion",
+                    "adapterVersion",
+                    "connectionState",
+                    "thunderbirdAvailable",
+                    "lastSuccessfulSynchronization"
+                  ],
+                  "properties": {
+                    "extensionVersion": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "maxLength": 24,
+                      "pattern": "^[0-9]+(?:\\.[0-9]+){1,3}$"
+                    },
+                    "adapterVersion": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "maxLength": 24,
+                      "pattern": "^[0-9]+(?:\\.[0-9]+){1,3}$"
+                    },
+                    "connectionState": {
+                      "type": "string",
+                      "enum": [
+                        "disconnected",
+                        "connecting",
+                        "connected",
+                        "degraded"
+                      ]
+                    },
+                    "thunderbirdAvailable": {
+                      "type": "boolean"
+                    },
+                    "lastSuccessfulSynchronization": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/accounts": {
+      "get": {
+        "operationId": "accounts",
+        "x-local-api-scope": "accounts.read",
+        "responses": {
+          "200": {
+            "description": "Latest live account snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "accounts"
+                  ],
+                  "properties": {
+                    "accounts": {
+                      "type": "array",
+                      "maxItems": 128,
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "id",
+                          "type"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 128,
+                            "pattern": "^[a-zA-Z0-9_.-]+$"
+                          },
+                          "type": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 32,
+                            "pattern": "^[a-zA-Z0-9_.-]+$"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No live account snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "code"
+                  ],
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "enum": [
+                        "accounts_unavailable"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,37 @@
+name: Thunderbird plugin CI
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: local-api-plugin-thunderbird
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: knittingcode/local-api-sdk
+          ref: 5078e5c6e39d538dff9259ef9c96ee302ea872e9
+          token: ${{ secrets.LOCAL_API_SDK_READ_TOKEN }}
+          path: local-api-sdk
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: knittingcode/local-api
+          ref: c4393faa20406bf36b1ac98e3b9b14b0ff637105
+          token: ${{ secrets.LOCAL_API_ENGINE_READ_TOKEN }}
+          path: local-api
+          persist-credentials: false
+      - working-directory: local-api
+        run: cargo +stable build --locked
+      - working-directory: local-api-plugin-thunderbird
+        run: |
+          PYTHONPATH=../local-api-sdk python3 -m unittest -v
+          node tests/background.test.cjs
+          PYTHONPATH=. python3 tests/e2e.py ../local-api/target/debug/local-api

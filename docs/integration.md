@@ -1,29 +1,61 @@
 # Thunderbird integration
 
-## Process boundaries
+The Local API engine starts the Python SDK worker on descriptor 3 and
+identifies it through the approved bundle and contract digest. The worker
+implements Local API wire 1.0 using the existing SDK. The engine is
+responsible for HTTP authorization, contract validation and supervision.
 
-`HTTP client → Local API engine ↔ supervised plugin worker ↔ Thunderbird-launched native adapter ↔ MailExtension background context`
+Thunderbird starts the adapter through `messenger.runtime.connectNative()`.
+The Manifest V2 add-on targets Thunderbird 140 and later and uses the
+stable ID `local-api-thunderbird@knittingcode`. Its permissions cover
+Native Messaging, reading accounts, and storing the bridge credential.
+[Thunderbird MailExtensions](https://developer.thunderbird.net/add-ons/mailextensions)
+· [Supported WebExtension APIs](https://developer.thunderbird.net/add-ons/mailextensions/supported-webextension-api)
 
-The supervised Rust worker owns its Local API manifest, OpenAPI contract, invocation mapping, event publication, and application availability. Thunderbird starts the native adapter through `messenger.runtime.connectNative()`. The add-on owns application permissions and invokes supported MailExtension APIs. The adapter translates a narrow, versioned bridge protocol and relays it over a private Unix socket to the worker. Keeping the worker and native host separate lets the engine retain launch-based identity and lets Thunderbird control its own child lifecycle.
+## Bridge lifecycle
 
-The worker makes no assumptions about direct access to Thunderbird databases, profile files or UI internals. Use MailExtension APIs to preserve Thunderbird's own lifecycle and behavior. A generic engine has no understanding of accounts, profiles, folders or message IDs.
+The adapter converts Mozilla's native-endian, 32-bit stdio frames into
+big-endian frames on the Unix socket. Both legs carry UTF-8 JSON with a
+64 KiB limit. The Thunderbird-facing and worker-facing sides use a fixed
+version-1 handshake and a single outstanding synchronization request. The
+adapter adds its own version to the handshake. Browser stdout is reserved
+for protocol frames. [Mozilla Native Messaging](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_messaging)
 
-## Pairing and bridge
+The installer generates an owner-only 256-bit bridge credential. The
+operator enters it into the chosen profile's popup. The add-on stores it
+in `storage.local`, and the worker compares it during negotiation on a
+private Unix socket after checking the peer UID. The worker serves one
+active profile at a time. This phase uses a persistent shared credential
+for explicit enrollment. One-time pairing and credential rotation are
+future work. The native host allowlist and bridge credential grant access
+to the bridge. Local API approvals and HTTP credentials are separate.
 
-Install an OS-specific Native Messaging manifest separately from the Local API manifest. Set `type` to `stdio`, `name` to `com.knittingcode.local_api_thunderbird`, `path` to an absolute, stable adapter launcher, and `allowed_extensions` to the add-on's fixed Gecko ID (proposed `local-api-thunderbird@knittingcode`). Installer updates to the launcher or manifest use an owner-only atomic replacement. Keep the launcher/bridge compatible with the previous worker during the upgrade window. Install the signed add-on through Thunderbird's supported installation mechanism and require the user to approve its permissions. Host locations and dispatch behavior must be verified for the supported Thunderbird builds; Mozilla's generic docs describe the baseline, and confined packages may require separate integration. [Native manifests](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_manifests).
+The extension takes an initial snapshot after negotiation and refreshes it
+four seconds after each acknowledgement. Failures close the port and
+schedule exponential backoff with jitter. An incompatible protocol or
+rejected credential needs an operator to reconnect using the popup. Each
+new connection negotiates afresh. The worker bounds handshake and frame
+timeouts, clears the account snapshot on disconnect and drops stalled
+sessions after 15 seconds. The worker uses a lock to protect the socket
+pathname across supervision restarts.
 
-For the pilot, permit one explicitly paired Thunderbird profile per OS user. On first setup, the worker opens a short-lived, operator-initiated pairing window via its local setup command. Generate a cryptographically random, single-use 128-bit code, display it only in the setup UI and have the user enter it in the chosen profile's add-on UI. Over the Native Messaging relay, redeem the code against the worker's private socket, with a five-minute expiry and a small failed-attempt limit. Return a fresh profile credential for add-on local storage and store only its digest in worker-owned local state. Pairing grants no HTTP scope. Each later bridge connection must verify the socket's same-user peer credentials and authenticate the profile using its credential. Reject concurrent bridges; changing profiles requires explicit unpairing and rotation. Pairing credentials stay local during migration. The add-on allowlist is enforced by Thunderbird; arguments conveying the extension ID are diagnostic context, not standalone proof. Same-user adversaries remain in the platform's trusted local boundary.
+## HTTP contract
 
-Native Messaging uses native-endian 32-bit byte lengths and UTF-8 JSON. Reserve stdout for frames, keep diagnostics on stderr and limit both directions to 64 KiB, below the documented 1 MB native application outbound ceiling. The inner bridge uses separate exact version negotiation, request IDs, relative deadlines, bounded queues and explicit reply/error and event messages. Use big-endian framing on the worker Unix socket and translate at the adapter. Allowlist operations and validate frames at every hop. Keep the profile credential in the bridge handshake only and exclude it from logs. A port close or application shutdown marks the bridge unavailable, fails outstanding calls without replay and invalidates connection-bound IDs. The adapter exits on port loss. The background context reconnects with jittered backoff and registers event listeners according to the tested manifest lifecycle. [Native Messaging](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_messaging), [Thunderbird event listeners](https://webextension-api.thunderbird.net/en/beta-mv2/guides/eventListeners.html).
+The engine mounts both operations at `/api/v1/plugins/thunderbird` and
+adds the `/thunderbird` alias when approved by the operator.
 
-## Initial capability contract
+- `GET /status` reports the latest negotiated versions, availability of
+  the paired Thunderbird profile, connection state and the last
+  successful synchronization timestamp in UTC. Versions and timestamp
+  start as null after a worker restart. They remain available during a
+  Thunderbird disconnect in the same worker lifetime.
+- `GET /accounts` serves the current in-memory snapshot or HTTP 503 with
+  `accounts_unavailable` when synchronization is unavailable. The extension
+  uses `accounts.list(false)` and projects only account IDs and types.
+  It accepts up to 128 accounts and reports a degraded state if listing
+  fails or exceeds that limit. The worker rejects malformed objects and
+  duplicate IDs before updating the snapshot.
+  [Thunderbird accounts API](https://webextension-api.thunderbird.net/en/mv2/accounts.html)
 
-Use plugin ID `com.knittingcode.thunderbird` and start with read-only account summaries under an `accounts.read` Local API scope. Project the minimum fields from the account listing API and omit identities and credentials. Gate new-mail notification under a separate `mail.events` scope. Publish a coarse notification with an opaque short-lived account handle and count; omit senders, subjects, bodies, folders and attachment metadata. Treat emitted counts as hints and let clients refresh after loss. Honor MailExtension list pagination and enforce response limits. Do not expose Thunderbird's internal message IDs as durable HTTP identifiers; they can change across moves and restarts. Add-on permissions for this slice are `nativeMessaging`, `accountsRead` and `messagesRead` when the event feature is installed. Document that Thunderbird grants mail-read capability to the add-on even when the exposed API only publishes coarse notifications. [Accounts API](https://webextension-api.thunderbird.net/en/daily-mv3/accounts.html), [Messages API](https://webextension-api.thunderbird.net/en/mv2/messages.html).
-
-When the bridge is absent, application operations return the SDK's `unavailable` failure and the installed contract remains discoverable according to engine policy. Propagate deadline expiry and cancellation through the bridge as best effort. Map extension permission denial to a declared sanitized error, and invalidate bridge readiness as needed when permissions change. Later write operations require individual scopes, application-level outcome semantics and explicit design review.
-
-## Packaging and validation
-
-Publish the Linux worker and adapter together as an architecture-specific verified bundle; sign and version the XPI as a separate artifact in the plugin repository. Declare the supported Thunderbird, bridge and wire versions for each release. Install the adapter under a stable host entry point so an interrupted worker upgrade cannot leave a manifest pointing at an incomplete version. The engine bundle transaction does not include Thunderbird's XPI installation; support an overlapping bridge version or disable access and give a clear repair status. Preserve old compatible stages for rollback.
-
-Test with a disposable profile and synthetic mail. Verify native-host discovery, manifest selection for the target installation, identity and pairing, denied events, bridge restart, cancelled calls, incompatible versions and size limits. Initial Linux packaging targets a conventional unconfined build subject to the feasibility test. The workspace's Ubuntu package metadata identifies a Snap transition package; native host discovery and confinement behavior were not established here. Evaluate Snap and Flatpak separately. On macOS validate path, signing and per-user native manifest discovery. On Windows validate Thunderbird's host registration lookup, user-scoped registry entries, pipe ACLs and binary-mode stdio.
+Mail operations and events are outside Phase 1. Account data stays in
+memory and the bridge emits no account metadata or credentials in logs.

@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Local API Thunderbird</title>
+  <script src="popup.js" defer></script>
+</head>
+<body>
+  <p id="status" role="status">Checking connection…</p>
+  <form>
+    <label for="token">Bridge credential</label>
+    <input id="token" type="password" required pattern="[a-f0-9]{64}" autocomplete="off">
+    <button>Connect</button>
+  </form>
+</body>
+</html>
