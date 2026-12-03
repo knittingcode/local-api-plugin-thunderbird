@@ -4,6 +4,10 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      expected_version:
+        description: Stable version to publish (for example 0.3.0)
+        type: string
+        required: false
       publish:
         description: Publish the tested immutable release
         type: boolean
@@ -24,26 +28,31 @@ jobs:
         with:
           repository: knittingcode/local-api-sdk
           ref: 5078e5c6e39d538dff9259ef9c96ee302ea872e9
-          token: ${{ secrets.LOCAL_API_SDK_READ_TOKEN }}
           path: local-api-sdk
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: knittingcode/local-api
           ref: c4393faa20406bf36b1ac98e3b9b14b0ff637105
-          token: ${{ secrets.LOCAL_API_ENGINE_READ_TOKEN }}
           path: local-api
           persist-credentials: false
       - working-directory: local-api
         run: |
           cargo +stable build --locked
           cargo +stable test --locked
+      - name: Install OpenAPI validator
+        run: |
+          python3 -m venv "$RUNNER_TEMP/contract-venv"
+          "$RUNNER_TEMP/contract-venv/bin/pip" install 'openapi-spec-validator==0.7.2'
       - working-directory: local-api-plugin-thunderbird
         run: |
+          "$RUNNER_TEMP/contract-venv/bin/openapi-spec-validator" openapi.json
           make lint test
           make integration ENGINE=../local-api/target/debug/local-api
-          make release
-          (cd release-dist && sha256sum --check SHA256SUMS)
+          python3 release.py release-dist --sdk ../local-api-sdk --source-commit "$GITHUB_SHA"
+          (cd release-dist && sha256sum --check --strict SHA256SUMS)
+          python3 release.py "$RUNNER_TEMP/rebuild" --sdk ../local-api-sdk --source-commit "$GITHUB_SHA"
+          diff -r release-dist "$RUNNER_TEMP/rebuild"
       - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
         with:
           name: thunderbird-distribution
@@ -57,6 +66,7 @@ jobs:
     environment: thunderbird-release
     permissions:
       contents: write
+      id-token: write
     concurrency: thunderbird-release
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
@@ -67,14 +77,35 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.LOCAL_API_RELEASE_SETTINGS_READ_TOKEN }}
         run: |
+          set -euo pipefail
           gh api --header 'X-GitHub-Api-Version: 2026-03-10' "repos/$GITHUB_REPOSITORY/immutable-releases" |
             jq -e '.enabled == true' >/dev/null
+      - uses: sigstore/cosign-installer@v4.1.3 # Immutable upstream release
       - working-directory: distribution
         env:
           GH_TOKEN: ${{ github.token }}
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
         run: |
           set -euo pipefail
-          sha256sum --check SHA256SUMS
-          version=$(jq -er '.version | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' release-manifest.json)
+          sha256sum --check --strict SHA256SUMS
+          test "$(cat SOURCE_COMMIT)" = "$GITHUB_SHA"
+          version=$(jq -er '.version | select(test("^(0|[1-9][0-9]{0,5})\\.(0|[1-9][0-9]{0,5})\\.(0|[1-9][0-9]{0,5})$"))' release-manifest.json)
+          test "$version" = "$EXPECTED_VERSION"
+          jq -e --arg repo "$GITHUB_REPOSITORY" '.schema == 1 and .repository == $repo' release-manifest.json >/dev/null
+          jq -er '
+            .assets | to_entries[] |
+            select(.key | test("^[A-Za-z0-9._-]+$")) |
+            select(.value | test("^[a-f0-9]{64}$")) |
+            .value + "  " + .key
+          ' release-manifest.json > manifest-checksums
+          grep -v '  release-manifest.json$' SHA256SUMS > asset-checksums
+          diff -u asset-checksums manifest-checksums
+          rm manifest-checksums asset-checksums
+          cosign sign-blob release-manifest.json --bundle release-manifest.sigstore.json --yes
+          cosign verify-blob release-manifest.json --bundle release-manifest.sigstore.json \
+            --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/ci.yml@refs/heads/main" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
           gh release create "v$version" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "Thunderbird v$version" --notes-file CHANGELOG.md --generate-notes ./*
+            --title "Thunderbird v$version" --notes-file CHANGELOG.md --latest=false ./*
+          gh release view "v$version" --repo "$GITHUB_REPOSITORY" --json isImmutable,isPrerelease,isDraft \
+            --jq 'if .isImmutable and (.isPrerelease | not) and (.isDraft | not) then true else error("Unexpected release state") end'

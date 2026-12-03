@@ -1,10 +1,10 @@
 # Local API Thunderbird v0.3.0
 
 A Thunderbird MailExtension, Native Messaging adapter, supervised Local API
-worker and private release manager. The plugin uses Manifest V2 and requires
+worker and public release manager. The plugin uses Manifest V2 and requires
 Thunderbird 140 or newer. It uses Local API engine v0.1.0 and SDK wire v1.0.
 
-For authenticated release installs, daily update checks, rollback and device
+For verified public release installs, daily update checks, rollback and device
 migration, see [Installation and updates](docs/updates.md).
 
 ## Upgrade from a source checkout
@@ -41,7 +41,7 @@ a separate opt-in. The options page shows bridge state and the last
 successful synchronization in the current extension session.
 
 The XPI is installed with Thunderbird's normal compatibility and permission
-checks. A local XPI does not configure a private update feed. Thunderbird
+checks. Thunderbird
 supports a self-hosted update URL with an update manifest, but this plugin
 ships without one. Use the assisted file update for every release and
 retain Thunderbird's normal signature and policy settings. A temporarily
@@ -274,10 +274,15 @@ PYTHONPATH=. python3 tests/e2e.py ../local-api/target/debug/local-api
 The HTTP integration test launches a separate engine using disposable XDG
 directories. It covers registration, both HTTP endpoints, authorization,
 response validation, engine restart and restart of a synthetic Thunderbird
-stdio client. CI needs `LOCAL_API_SDK_READ_TOKEN` and
-`LOCAL_API_ENGINE_READ_TOKEN` with read access to the private checkouts.
-The publishing job also needs the protected release environment described in
-[Installation and updates](docs/updates.md).
+stdio client. CI checks out both public dependencies at reviewed commit
+SHAs, validates OpenAPI, and compares two independently built distributions.
+Run `make lint test` and `make release` to reproduce the local checks. Python
+3.11+, Node.js and the local Rust engine are required for development. Cosign
+3.x verifies public releases from the update manager.
+
+The [integration guide](docs/integration.md) covers Snap and Native Messaging
+diagnostics. Review [Contributing](CONTRIBUTING.md), [Security](SECURITY.md)
+and [Installation and updates](docs/updates.md) before publishing or deploying.
 
 - [Integration architecture](docs/integration.md)
 - [Local API engine](https://github.com/knittingcode/local-api)

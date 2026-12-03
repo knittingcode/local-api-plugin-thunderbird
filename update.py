@@ -1,4 +1,4 @@
-"""Discover authenticated Thunderbird plugin releases and install verified native assets."""
+"""Discover public Thunderbird plugin releases and install verified native assets."""
 
 import argparse
 from hashlib import sha256
@@ -11,51 +11,105 @@ import subprocess
 import sys
 import tempfile
 import time
+from http.client import HTTPException
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zipfile import BadZipFile, ZipFile
 
 from bridge import VERSION
 from build import HOST, SCOPES, validate_package
 from install import Installer, atomic_write, optional_bytes, private_dir
-from release import MANIFEST, NATIVE_FILES, PACKAGE, REPOSITORY, SETTINGS, XPI
+from release import MANIFEST, NATIVE_FILES, PACKAGE, REPOSITORY, SETTINGS, SIGNATURE, SIGNER, XPI
 
 DAY = 86400
 MAX_FILE = 8 * 1024 * 1024
 
 
 def version_tuple(version):
-    if not isinstance(version, str) or not re.fullmatch(r"(0|[1-9]\d{0,5})(\.(0|[1-9]\d{0,5})){2}", version):
+    if not isinstance(version, str) or not re.fullmatch(r"(0|[1-9][0-9]{0,5})(\.(0|[1-9][0-9]{0,5})){2}", version):
         raise ValueError("Expected a stable Semantic Version")
     return tuple(map(int, version.split(".")))
 
 
-def gh(*arguments):
+class SignatureError(ValueError):
+    pass
+
+
+def verify_manifest(path, signature):
     try:
-        return subprocess.run(["gh", *arguments], check=True, capture_output=True, timeout=60,
-                              env={**os.environ, "GH_PROMPT_DISABLED": "1"}).stdout
+        subprocess.run(["cosign", "verify-blob", str(path), "--bundle", str(signature),
+                        "--certificate-identity", SIGNER,
+                        "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com"],
+                       check=True, capture_output=True, timeout=60)
     except (OSError, subprocess.SubprocessError) as error:
-        raise ValueError("GitHub release request or attestation verification failed") from error
+        raise SignatureError("Cosign could not verify the protected release workflow signature") from error
 
 
-def fetch(tag, filename, directory, digest=None):
+class RateLimited(ValueError):
+    def __init__(self, reset):
+        super().__init__("GitHub API rate limit reached")
+        self.reset = reset
+
+
+class ReleaseRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        url = urlsplit(newurl)
+        if url.scheme != "https" or url.netloc != "release-assets.githubusercontent.com":
+            raise ValueError("Unexpected GitHub release redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def public_bytes(url, limit, accept):
+    request = Request(url, headers={
+        "Accept": accept, "User-Agent": "local-api-thunderbird",
+        "X-GitHub-Api-Version": "2026-03-10",
+    })
+    try:
+        with build_opener(ReleaseRedirect()).open(request, timeout=20) as response:
+            data = response.read(limit + 1)
+    except HTTPError as error:
+        error.close()
+        if error.code == 429 or (error.code == 403 and (
+            error.headers.get("X-RateLimit-Remaining") == "0" or error.headers.get("Retry-After")
+        )):
+            now = int(time.time())
+            reset = error.headers.get("X-RateLimit-Reset", "")
+            retry = error.headers.get("Retry-After", "")
+            deadlines = [now + 900]
+            if reset.isascii() and reset.isdecimal() and len(reset) <= 12:
+                deadlines.append(int(reset))
+            if retry.isascii() and retry.isdecimal() and len(retry) <= 8:
+                deadlines.append(now + int(retry))
+            raise RateLimited(min(now + DAY, max(deadlines))) from error
+        raise
+    except HTTPException as error:
+        raise ValueError("Interrupted GitHub release response") from error
+    if not data or len(data) > limit:
+        raise ValueError("Missing or oversized GitHub release response")
+    return data
+
+
+def fetch(tag, filename, directory, digest):
     target = directory / filename
-    gh("release", "download", tag, "--repo", REPOSITORY, "--pattern", filename,
-       "--dir", str(directory))
-    if not target.is_file() or target.stat().st_size > MAX_FILE:
-        raise ValueError(f"Missing or oversized release asset {filename}")
-    gh("release", "verify-asset", tag, str(target), "--repo", REPOSITORY)
-    if digest is not None and sha256(target.read_bytes()).hexdigest() != digest:
+    data = public_bytes(f"https://github.com/{REPOSITORY}/releases/download/{tag}/{filename}",
+                        MAX_FILE, "application/octet-stream")
+    if sha256(data).hexdigest() != digest:
         raise ValueError(f"Release digest mismatch for {filename}")
+    atomic_write(target, data, 0o600)
     return target
 
 
-def manifest(tag, directory, engine):
-    path = fetch(tag, MANIFEST, directory)
+def manifest(tag, directory, engine, digests):
+    path = fetch(tag, MANIFEST, directory, digests[MANIFEST])
+    signature = fetch(tag, SIGNATURE, directory, digests[SIGNATURE])
+    verify_manifest(path, signature)
     doc = json.loads(path.read_bytes())
     if not isinstance(doc, dict):
         raise ValueError("Invalid release manifest")
     if (doc.get("repository"), doc.get("version")) != (REPOSITORY, tag[1:]):
         raise ValueError("Invalid release manifest identity")
-    if doc.get("schema") != 1:
+    if type(doc.get("schema")) is not int or doc["schema"] != 1:
         return None
     assets = doc.get("assets")
     if not isinstance(assets, dict) or not all(
@@ -71,12 +125,16 @@ def manifest(tag, directory, engine):
 
 
 def discover(installed, engine, directory):
-    releases = json.loads(gh("api", "--hostname", "github.com", f"repos/{REPOSITORY}/releases?per_page=30"))
+    releases = json.loads(public_bytes(f"https://api.github.com/repos/{REPOSITORY}/releases?per_page=30",
+                                       MAX_FILE, "application/vnd.github+json"))
+    if not isinstance(releases, list):
+        raise ValueError("Invalid GitHub release metadata")
     candidates = []
     floor = version_tuple(installed) if installed else (0, 0, 0)
     for record in releases:
         tag = record["tag_name"]
-        if record["draft"] or record["prerelease"] or not record.get("immutable") or not tag.startswith("v"):
+        if (record["draft"] is not False or record["prerelease"] is not False
+                or record.get("immutable") is not True or not isinstance(tag, str) or not tag.startswith("v")):
             continue
         try:
             number = version_tuple(tag[1:])
@@ -85,14 +143,21 @@ def discover(installed, engine, directory):
         if number > floor:
             candidates.append((number, tag, record.get("assets", [])))
     for _, tag, assets in sorted(candidates, key=lambda candidate: candidate[0], reverse=True):
-        sizes = {item["name"]: item.get("size") for item in assets if item.get("state") == "uploaded"}
-        if not all(type(sizes.get(name)) is int and 0 < sizes[name] <= MAX_FILE
-                   for name in (MANIFEST, PACKAGE, XPI)):
-            raise ValueError(f"Missing or oversized assets in {tag}")
-        doc = manifest(tag, directory, engine)
+        uploaded = {item["name"]: item for item in assets if item.get("state") == "uploaded"}
+        digests = {}
+        for name in (MANIFEST, SIGNATURE, PACKAGE, XPI):
+            size = uploaded.get(name, {}).get("size")
+            if type(size) is not int or not 0 < size <= MAX_FILE:
+                raise ValueError(f"Missing or oversized assets in {tag}")
+            digest = uploaded[name].get("digest")
+            if not isinstance(digest, str) or not re.fullmatch("sha256:[a-f0-9]{64}", digest):
+                raise ValueError(f"Missing or invalid GitHub release digest for {name}")
+            digests[name] = digest[7:]
+        doc = manifest(tag, directory, engine, digests)
         if doc:
+            if any(doc["assets"][name] != digests[name] for name in (PACKAGE, XPI)):
+                raise ValueError("Signed release digests disagree with immutable release metadata")
             return doc
-        (directory / MANIFEST).unlink()
     return None
 
 
@@ -142,14 +207,27 @@ def read_status(path):
         return {}
 
 
+def download_verified(doc, cache):
+    private_dir(cache)
+    tag = "v" + doc["version"]
+    paths = []
+    for name in (PACKAGE, XPI):
+        digest = doc["assets"][name]
+        path = cache / name
+        if not (path.is_file() and path.stat().st_size <= MAX_FILE
+                and sha256(path.read_bytes()).hexdigest() == digest):
+            fetch(tag, name, cache, digest)
+        paths.append(path)
+    return paths
+
+
 def run_update(installer, action, scopes, scheduled, interval, automatic=False):
-    _, installed = installer.installed()
     state = installer.state / "update-status.json"
     private_dir(installer.state)
     with installer.lock():
         if action == "apply":
             installer.recover()
-            _, installed = installer.installed()
+        _, installed = installer.installed()
         previous = read_status(state)
         now = int(time.time())
         if scheduled and (installer.state / "checks-disabled").exists():
@@ -161,14 +239,21 @@ def run_update(installer, action, scopes, scheduled, interval, automatic=False):
                 engine = installer.cli("--version").strip().removeprefix("local-api ")
                 with tempfile.TemporaryDirectory(dir=installer.state) as directory:
                     doc = discover(installed, engine, Path(directory))
+                    if doc:
+                        download_verified(doc, installer.state / "downloads")
                 result = {"installed": installed, "available": doc["version"] if doc else None,
                           "checkedAt": now, "nextCheck": now + interval, "failures": 0}
-            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
                 failures = previous.get("failures", 0)
                 failures = min(failures + 1, 8) if type(failures) is int and 0 <= failures <= 8 else 1
                 result = {"installed": installed, "available": None, "checkedAt": now,
                           "nextCheck": now + min(interval, 900 * 2 ** (failures - 1)),
                           "failures": failures, "error": "release_check_failed"}
+                if isinstance(error, RateLimited):
+                    result["nextCheck"] = max(result["nextCheck"], error.reset)
+                    result["error"] = "github_rate_limited"
+                elif isinstance(error, SignatureError):
+                    result["error"] = "release_signature_failed"
             atomic_write(state, json.dumps(result).encode(), 0o600)
             print(json.dumps(result))
             return bool(result["failures"])
@@ -182,13 +267,17 @@ def run_update(installer, action, scopes, scheduled, interval, automatic=False):
     engine = installer.cli("--version").strip().removeprefix("local-api ")
     with tempfile.TemporaryDirectory(dir=installer.state) as directory:
         root = Path(directory)
-        doc = discover(installed, engine, root)
+        with installer.lock():
+            _, installed = installer.installed()
+            doc = discover(installed, engine, root)
+            if doc:
+                package, xpi = download_verified(doc, installer.state / "downloads")
+                package = shutil.copyfile(package, root / PACKAGE)
+                xpi = shutil.copyfile(xpi, root / XPI)
         if not doc:
             print("No newer compatible immutable release.")
             return False
         tag = "v" + doc["version"]
-        package = fetch(tag, PACKAGE, root, doc["assets"][PACKAGE])
-        xpi = fetch(tag, XPI, root, doc["assets"][XPI])
         dest = root / "native"
         extract_package(package, dest, installer)
         shutil.copyfile(xpi, dest / XPI)

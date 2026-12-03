@@ -4,6 +4,7 @@ import argparse
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import shutil
 import tempfile
 
@@ -13,13 +14,17 @@ from build import HOST, ROOT, archive_files, build
 PACKAGE = "thunderbird-linux.zip"
 XPI = "local-api-thunderbird.xpi"
 MANIFEST = "release-manifest.json"
+SIGNATURE = "release-manifest.sigstore.json"
 MANAGER = "local-api-thunderbird"
 REPOSITORY = "knittingcode/local-api-plugin-thunderbird"
+SIGNER = f"https://github.com/{REPOSITORY}/.github/workflows/ci.yml@refs/heads/main"
 SETTINGS = b"SOCKET = '/local-api-thunderbird/bridge.sock'\nTOKEN_FILE = '/local-api-thunderbird/bridge-token'\n"
 NATIVE_FILES = (HOST, "bundle/plugin.json", "bundle/openapi.json", "bundle/bin/thunderbird")
 
 
-def release(destination, sdk):
+def release(destination, sdk, source_commit=None):
+    if source_commit is not None and not re.fullmatch(r"[a-f0-9]{40}", source_commit):
+        raise ValueError("Expected the full source commit SHA")
     destination.mkdir(mode=0o700, parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
@@ -33,6 +38,8 @@ def release(destination, sdk):
             shutil.copyfile(ROOT / f"{module}.py", manager / f"{module}.py")
         (manager / "__main__.py").write_text("from update import main\nmain()\n")
         archive_files(destination / MANAGER, manager, "/usr/bin/python3 -I")
+    if source_commit is not None:
+        (destination / "SOURCE_COMMIT").write_text(source_commit + "\n")
     for filename in ("CHANGELOG.md", "docs/updates.md", "systemd/local-api-thunderbird-update.service",
                      "systemd/local-api-thunderbird-update.timer"):
         shutil.copyfile(ROOT / filename, destination / Path(filename).name)
@@ -51,5 +58,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
     parser.add_argument("--sdk", type=Path, default=ROOT.parent / "local-api-sdk")
+    parser.add_argument("--source-commit")
     args = parser.parse_args()
-    release(args.destination, args.sdk)
+    release(args.destination, args.sdk, args.source_commit)

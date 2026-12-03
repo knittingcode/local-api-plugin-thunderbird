@@ -2,3 +2,7 @@ __pycache__/
 *.pyc
 /dist/
 /release-dist/
+.venv/
+.env
+*.token
+bridge-token

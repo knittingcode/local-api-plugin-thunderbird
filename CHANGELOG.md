@@ -1,4 +1,8 @@
 ## Thunderbird v0.3.0
+## Unreleased
+
+- Check public releases and download signed updates without a GitHub account.
+- Validate reproducible distributions before the protected release job.
 
 - Open recent messages in Thunderbird and grant read-status changes explicitly.
 - Keep existing account and folder choices, search folder tables, and transfer sharing preferences between devices.

@@ -2,30 +2,35 @@
 
 The distribution supports Linux, Thunderbird 140 and later, and Local API
 engine 0.1.0 with plugin wire 1.0. The v0.3.0 XPI keeps the existing extension ID
-and local settings. Use Python 3, systemd user services if desired, and a GitHub
-CLI version with `gh release verify-asset`. For unattended checks, the user
-service must be able to access the CLI's existing GitHub authentication.
+and local settings. Use Python 3.11 or later and Cosign 3.x installed from
+a trusted distribution. The optional scheduler uses systemd user services.
 
-## Install from private GitHub Releases
+## Install from public GitHub Releases
 
 Install and start Local API 0.1.0 using the engine repository's installation
-instructions. Install Thunderbird and sign in to GitHub CLI using
-`gh auth login --hostname github.com`. Use a credential restricted to read
-access to repository contents when possible. Keep authentication local to the
-user account.
-
-After an approved release exists, bootstrap the manager from its immutable
-release. Check the version and repository before running these commands.
+instructions. Once an approved release exists, download the manifest, its
+Sigstore bundle and the manager from the public release. The following commands
+verify the workflow signature and manager digest before installation.
 
 ```sh
-set -e
+set -eu
 repo=knittingcode/local-api-plugin-thunderbird
 tag=v0.3.0
 stage=$(mktemp -d)
-gh release verify "$tag" --repo "$repo"
-gh release download "$tag" --repo "$repo" --dir "$stage" \
-  --pattern local-api-thunderbird --pattern 'local-api-thunderbird-update.*'
-gh release verify-asset "$tag" "$stage/local-api-thunderbird" --repo "$repo"
+for asset in release-manifest.json release-manifest.sigstore.json local-api-thunderbird; do
+  curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    "https://github.com/$repo/releases/download/$tag/$asset" --output "$stage/$asset"
+done
+cosign verify-blob "$stage/release-manifest.json" --bundle "$stage/release-manifest.sigstore.json" \
+  --certificate-identity "https://github.com/$repo/.github/workflows/ci.yml@refs/heads/main" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+(
+  cd "$stage"
+  jq -er --arg repo "$repo" --arg version "${tag#v}" \
+    'select(.repository == $repo and .version == $version) | .assets["local-api-thunderbird"] |
+     select(test("^[a-f0-9]{64}$")) + "  local-api-thunderbird"' release-manifest.json |
+    sha256sum --check --strict
+)
 install -D -m 700 "$stage/local-api-thunderbird" "$HOME/.local/bin/local-api-thunderbird"
 export PATH="$HOME/.local/bin:$PATH"
 local-api-thunderbird version
@@ -75,7 +80,13 @@ Verify the two timer assets before installing them.
 
 ```sh
 for unit in local-api-thunderbird-update.service local-api-thunderbird-update.timer; do
-  gh release verify-asset "$tag" "$stage/$unit" --repo "$repo"
+  curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    "https://github.com/$repo/releases/download/$tag/$unit" --output "$stage/$unit"
+  (
+    cd "$stage"
+    jq -er --arg unit "$unit" '.assets[$unit] | select(test("^[a-f0-9]{64}$")) + "  " + $unit' \
+      release-manifest.json | sha256sum --check --strict
+  )
   install -D -m 644 "$stage/$unit" "$HOME/.config/systemd/user/$unit"
 done
 systemctl --user daemon-reload
@@ -86,7 +97,10 @@ journalctl --user -u local-api-thunderbird-update.service -n 25
 
 The timer wakes hourly with jitter. Persisted state limits successful checks to
 once per day by default and unsuccessful checks to an exponential backoff
-starting at 15 minutes. A manual check bypasses the scheduler. Use
+starting at 15 minutes. Rate limits defer scheduled retries using GitHub's
+reset or retry headers. A successful check automatically downloads verified
+assets to a private cache and updates the available version. Offline checks
+leave the installation intact, and later checks retry interrupted transfers. A manual check bypasses the scheduler. Use
 `systemctl --user disable --now local-api-thunderbird-update.timer` to disable
 scheduled checks. Override the service's `ExecStart` to set
 `--interval-hours` or to provide the absolute `--engine` path before the
@@ -103,14 +117,20 @@ installs require a manual apply. XPI installation stays assisted.
 
 ## Trust and rollback
 
-Release discovery uses authenticated GitHub API calls. The updater considers
-the newest 30 release records, ignores drafts, prereleases and mutable
-releases, and compares stable SemVer versions. The chosen manifest must identify
-the repository, version, platform, engine and wire protocols. GitHub's signed
-immutable-release attestations verify the manifest and each downloaded asset
-against the exact repository and tag. SHA-256 checks bind the native archive
-and XPI to the verified manifest. The updater stages to a private directory and
-binds the portable native package to the local bridge paths before registration.
+Release discovery uses GitHub's public HTTPS release API and public release
+asset URLs. The updater considers the newest 30 release records, ignores
+drafts, prereleases and mutable releases, and compares stable SemVer versions.
+Cosign verifies the manifest against the GitHub Actions OIDC issuer and the
+exact protected main workflow. The signed manifest identifies the repository,
+version, compatibility requirements and SHA-256 digests of the native archive
+and XPI. Downloads are bounded, checked against those digests, and written
+atomically. The updater revalidates the signed manifest and cached bytes
+before binding the native package to the local bridge paths.
+
+GitHub's immutable-release attestation remains available independently for
+maintainer verification. GitHub CLI enforces login for its release verifier,
+so public clients use the workflow signature and Sigstore trust roots instead.
+Releases must include the signed bundle to be eligible for this update path.
 
 Native installation journals the prior worker approval, adapter and host
 manifest. It verifies the engine reports the intended worker version and
@@ -127,31 +147,19 @@ locking, staging, journaling and rollback are candidates for shared Local API
 infrastructure. XPI policy, the native host registration and Thunderbird
 preferences belong in the plugin.
 
-## XPI distribution options
+## XPI updates
 
-- **Self-hosted updates.** Gecko supports a manifest `update_url` and an update
-  JSON with the extension ID, version, compatible application range and HTTPS
-  XPI URL. A private GitHub release URL needs authentication and the installed
-  XPI has no private feed. The CLI's login is for the native updater only.
-  [Thunderbird manifest lint rules](https://github.com/thunderbird/webext-linter/blob/main/assets/registry.yaml)
-  · [Gecko update manifest format](https://extensionworkshop.com/documentation/publish/self-distribution/)
-- **Thunderbird Add-ons.** The Add-ons Manager supports automatic updates from
-  Thunderbird's catalog. The catalog's review guidance directs private-use
-  extensions to self-distribute.
-  [Thunderbird Add-ons FAQ](https://support.mozilla.org/en-US/kb/thunderbird-add-ons-frequently-asked-questions)
-  · [Thunderbird add-on review guide](https://addons-reviewer-guide.thunderbird.net/add-on-review-guide)
-- **Assisted private updates.** Use an attested XPI and Thunderbird's supported
-  file installation. Thunderbird's own signing, compatibility and update
-  permission rules remain in force. Thunderbird's build configuration differs
-  from Firefox's signing enforcement. Test the actual Snap and keep
-  `messagesUpdate` optional so upgrading grants no Thunderbird write access.
-  [Installing from file](https://support.mozilla.org/en-US/kb/installing-addon-thunderbird)
-  · [Thunderbird signing configuration](https://searchfox.org/comm-central/source/mail/moz.configure)
-  · [Thunderbird Snap Native Messaging](https://bugzilla.mozilla.org/show_bug.cgi?id=1940050)
-- **Hosted private feed.** Would require a separately operated HTTPS service and
-  an authentication mechanism supported by Thunderbird's update client. It
-  would also need validation against the installed Snap. The current distribution
-  uses the assisted path and has no XPI update server.
+Use the verified XPI and Thunderbird's **Install Add-on From File** workflow.
+Thunderbird supports a self-hosted HTTPS `update_url` and an update JSON keyed
+by the extension's stable ID, with a higher version, a compatible application
+range and the HTTPS XPI link. Thunderbird applies the target build's signing
+and policy requirements. A public release alone does not configure this feed.
+Enable self-hosting only after approving a stable feed origin and verifying
+the signed or policy-accepted XPI update end to end on the supported Snap.
+An approved Thunderbird Add-ons listing can also provide catalog updates.
+[Thunderbird update URL validation](https://github.com/thunderbird/webext-linter/blob/main/assets/registry.yaml)
+· [Gecko update manifest format](https://extensionworkshop.com/documentation/publish/self-distribution/)
+· [Thunderbird file installation](https://support.mozilla.org/en-US/kb/installing-addon-thunderbird)
 
 ## Migrate to a new device
 
@@ -160,8 +168,7 @@ preferences belong in the plugin.
    Transfer it privately. It excludes bridge credentials, GitHub authentication,
    message metadata and Local API HTTP credentials.
 2. Install Thunderbird and set up accounts, install and start Local API, then
-   follow the fresh install steps above. Reauthorize GitHub CLI, Local API
-   scopes and the Native Messaging portal independently. Pair using the new token.
+   follow the fresh install steps above. Reauthorize Local API scopes and the Native Messaging portal independently. Pair using the new token.
 3. Import the file in options, select a destination account per source, and
    apply the mapping. Matching uses exact paths inside the explicitly selected
    account. Review renamed or unmatched folders and click **Save settings**.
@@ -169,33 +176,44 @@ preferences belong in the plugin.
 
 ## First approved release
 
-Enable immutable releases in the private repository. Configure the
-`thunderbird-release` Actions environment with required reviewers and restrict
-deployments to main. Provide `LOCAL_API_SDK_READ_TOKEN` and `LOCAL_API_ENGINE_READ_TOKEN` for
-the pinned private checkouts. Add `LOCAL_API_RELEASE_SETTINGS_READ_TOKEN` to
-the protected release environment with Administration read permission on the
-plugin repository so the publish job can check immutability. Run CI, then verify the host and XPI with a disposable profile
-and synthetic messages. Dispatch **Thunderbird plugin CI** on main with
-`publish` enabled only after approval. Verify the resulting release and run an
-authenticated check and apply on a disposable install before enabling any
-automatic installation.
+Verify Immutable Releases is enabled. Configure the `thunderbird-release`
+Actions environment with required reviewers, prevention of self-review where
+appropriate, and main-only deployments. Add `LOCAL_API_RELEASE_SETTINGS_READ_TOKEN`
+to that environment with Administration read on this repository. GitHub's
+settings endpoint requires this permission even for public repositories.
+Require the read-only CI check on main and enable private vulnerability reporting,
+secret scanning and push protection where available. Review these settings
+before enforcing rules on existing workflows.
+
+Run CI and verify the host and XPI with a disposable profile and synthetic
+messages. After owner approval, dispatch **Thunderbird plugin CI** on main
+with the intended stable version and `publish` enabled. The job checks
+immutability, records the source commit, signs and verifies the manifest,
+publishes the tested assets, and checks the resulting release state.
+Investigate any failed job in Actions before retrying. If publication already
+succeeded, inspect the existing immutable release before taking further action.
+For a bad published version, use native rollback locally and issue a higher
+corrected version after review.
 
 ## Verify on the desktop host
 
-From a clean plugin checkout, run the disposable engine test before installing
-anything into the desktop profile.
+Run the disposable engine test before installing into a desktop profile.
 
 ```sh
 make lint test
 make integration ENGINE=../local-api/target/debug/local-api
-make release
-(cd release-dist && sha256sum --check SHA256SUMS)
+stage=$(mktemp -d)
+make release DEST="$stage/first"
+make release DEST="$stage/second"
+diff -r "$stage/first" "$stage/second"
+(cd "$stage/first" && sha256sum --check --strict SHA256SUMS)
 systemctl --user status local-api.service
 snap list thunderbird
 ```
 
-Use a disposable Thunderbird profile containing only synthetic mail for write,
-move, delete and open tests. The bridge accepts one active Thunderbird profile
+Use a separate test user with its own Local API installation and a disposable
+Thunderbird profile containing only synthetic mail for write, move, delete and
+open tests. The bridge accepts one active Thunderbird profile
 at a time. Close the other Thunderbird instance before connecting the test
 profile. To verify the source build before a release is published, keep the
 test artifact directory until all checks are done.
