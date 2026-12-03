@@ -2,6 +2,12 @@ name: Thunderbird plugin CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the tested immutable release
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -36,3 +42,39 @@ jobs:
         run: |
           make lint test
           make integration ENGINE=../local-api/target/debug/local-api
+          make release
+          (cd release-dist && sha256sum --check SHA256SUMS)
+      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        with:
+          name: thunderbird-distribution
+          path: local-api-plugin-thunderbird/release-dist/
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    needs: plugin
+    runs-on: ubuntu-latest
+    environment: thunderbird-release
+    permissions:
+      contents: write
+    concurrency: thunderbird-release
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: thunderbird-distribution
+          path: distribution
+      - name: Require immutable releases
+        env:
+          GH_TOKEN: ${{ secrets.LOCAL_API_RELEASE_SETTINGS_READ_TOKEN }}
+        run: |
+          gh api --header 'X-GitHub-Api-Version: 2026-03-10' "repos/$GITHUB_REPOSITORY/immutable-releases" |
+            jq -e '.enabled == true' >/dev/null
+      - working-directory: distribution
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha256sum --check SHA256SUMS
+          version=$(jq -er '.version | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' release-manifest.json)
+          gh release create "v$version" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Thunderbird v$version" --notes-file CHANGELOG.md --generate-notes ./*

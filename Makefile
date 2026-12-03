@@ -25,3 +25,7 @@ lint:
 
 install upgrade rollback diagnose uninstall:
 	$(PYTHON) install.py $@ "$(DEST)" --sdk "$(SDK)" --engine "$(ENGINE)" $(ARGS)
+
+.PHONY: release
+release:
+	$(PYTHON) release.py "$(if $(filter dist,$(DEST)),release-dist,$(DEST))" --sdk "$(SDK)"

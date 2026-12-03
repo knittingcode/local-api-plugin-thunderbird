@@ -1,0 +1,10 @@
+[Unit]
+Description=Schedule Local API Thunderbird release checks
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=15min
+
+[Install]
+WantedBy=timers.target

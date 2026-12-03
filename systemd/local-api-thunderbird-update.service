@@ -1,0 +1,9 @@
+[Unit]
+Description=Check for a verified Local API Thunderbird release
+
+[Service]
+Type=oneshot
+ExecStartPre=%h/.local/bin/local-api-thunderbird update recover
+ExecStart=%h/.local/bin/local-api-thunderbird update check --scheduled
+UMask=0077
+TimeoutStartSec=5min

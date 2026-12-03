@@ -1,10 +1,13 @@
-# Local API Thunderbird v0.2.0
+# Local API Thunderbird v0.3.0
 
-A read-only Thunderbird MailExtension, Native Messaging adapter, and
-supervised Local API worker. The plugin uses Manifest V2 and requires
+A Thunderbird MailExtension, Native Messaging adapter, supervised Local API
+worker and private release manager. The plugin uses Manifest V2 and requires
 Thunderbird 140 or newer. It uses Local API engine v0.1.0 and SDK wire v1.0.
 
-## Upgrade in a desktop user session
+For authenticated release installs, daily update checks, rollback and device
+migration, see [Installation and updates](docs/updates.md).
+
+## Upgrade from a source checkout
 
 Run these commands from the plugin checkout with the SDK checkout next to it.
 The installer uses the same XDG directories as the running engine.
@@ -27,8 +30,8 @@ its approval changes. No systemd service restart is needed.
 
 In Thunderbird **Add-ons and Themes**, use the gear menu's **Install Add-on
 From File** to install `$upgrade_root/artifacts/local-api-thunderbird.xpi`
-over the existing add-on. Keep the existing add-on installed and accept
-the new `messagesRead` permission only if you want mail metadata access.
+over the existing add-on. Keep the existing add-on installed and review
+the Thunderbird permission prompt if one appears.
 If the Snap file picker cannot access the package, copy it into
 `$HOME/snap/thunderbird/common/` and select that copy. The stable extension
 ID keeps existing storage, including `bridgeToken`. In the extension's
@@ -60,8 +63,8 @@ the native adapter and the host manifest. The same command can be retried
 after interruption. Running `make upgrade` again first recovers a pending
 native transaction. The engine retains the previous bundle by digest, so
 keep that bundle available while you need rollback. The live Thunderbird
-extension reconnects automatically. The v0.2.0 XPI can use the restored
-v0.1.0 native components for legacy status and accounts. Keep the XPI
+extension reconnects automatically. The v0.3.0 XPI supports read-only mail with v0.2.0 native components and
+legacy status and accounts with v0.1.0 native components. Keep the XPI
 installed if you want to preserve its preferences. Reapprove scopes
 explicitly when upgrading again after a rollback.
 
@@ -74,7 +77,7 @@ Thunderbird-side settings.
 
 The canonical base is `/api/v1/plugins/thunderbird`. The table shows paths
 under the optional `/thunderbird` alias. All calls use the existing Local API
-bearer token. The contract is version 1.1.0.
+bearer token. The contract is version 1.2.0.
 
 | GET path | Scope | Output |
 | --- | --- | --- |
@@ -84,6 +87,25 @@ bearer token. The contract is version 1.1.0.
 | `/thunderbird/messages/unread?folders=true` | `mail.messages.read` | Total and per-account unread counts. The query flag adds a selected-folder breakdown |
 | `/thunderbird/messages/recent?limit=10` | `mail.messages.read` | Recent summaries, newest first by message date, subject to the configured cap and hard cap of 50 |
 | `/thunderbird/messages/id/{messageId}` | `mail.messages.read` | Metadata for a message in the current recent snapshot |
+
+| POST path | Required plugin scope |
+| --- | --- |
+| `/thunderbird/messages/{messageId}/open` | `mail.messages.open` |
+| `/thunderbird/messages/{messageId}/mark-read` | `mail.messages.write` |
+| `/thunderbird/messages/{messageId}/mark-unread` | `mail.messages.write` |
+
+These requests use the engine's write credential and an empty body. The
+extension opens the selected message in an active tab using
+`messageDisplay.open`. Thunderbird's display preferences may mark a message
+read when it is opened. Explicit read-status changes use `messages.update`
+and require the separate Thunderbird permission granted in the options page.
+Commands require matching v0.3.0 components, a recent selected message, and
+an available bridge. Success is HTTP 204. A stale, moved, deleted or unknown
+identifier returns 404. Missing Thunderbird write permission returns 403.
+Offline, busy or unavailable sessions and unresolved operations return 503.
+Refresh the current metadata before retrying after a timeout.
+[Thunderbird message display API](https://webextension-api.thunderbird.net/en/mv2/messageDisplay.html)
+· [Thunderbird messages API](https://webextension-api.thunderbird.net/en/mv2/messages.html)
 
 The detail route uses the `id` segment because Local API wire 1.0's engine
 rejects an overlapping template beside the literal `unread` and `recent`
@@ -104,7 +126,8 @@ Subscribe to one topic per connection with
 `message.updated.v1`, `unread.changed.v1`, and `connection.changed.v1`.
 Thunderbird events drive message delivery and read and starred changes.
 Unread events report transitions between known folder counts. Message
-events contain IDs and flags. Connection events contain bridge state.
+events contain IDs and flags. Moves, deletion, and folder changes invalidate
+the snapshot. Those changes have no separate SSE topic. Connection events contain bridge state.
 Delivery is best effort, batched with the next heartbeat, and has no replay.
 A full queue can drop events. Reconnect and use the read endpoints to
 reconcile local state.
@@ -118,8 +141,8 @@ and message events requires enabling the folder. Subject and sender
 settings apply per account to both list and detail responses. Legacy
 `accounts.read` still exposes the same account IDs and types. The extension
 uses the existing `accountsRead`, `nativeMessaging`, and `storage`
-permissions plus `messagesRead`. It reads metadata through the official
-APIs and does not request mutation permissions.
+permissions plus `messagesRead`. Read and write access remain separate. Thunderbird grants `messagesUpdate`
+only after the user requests it in options.
 
 The extension maintains an in-memory cache. Counts come from Thunderbird's
 local folder state and are invalidated by folder and message changes or
@@ -145,10 +168,10 @@ a Thunderbird restart. Lookups reflect the latest cached selection.
 
 ### Compatibility
 
-| Component | v0.2.0 compatibility |
+| Component | v0.3.0 compatibility |
 | --- | --- |
 | MailExtension | Thunderbird 140+, stable ID `local-api-thunderbird@knittingcode` |
-| Native adapter and worker | Protocol 1. Legacy sync supports either v0.1.0 peer. Mail sync requires all three v0.2.0 components |
+| Native adapter and worker | Protocol 1. Legacy sync supports either v0.1.0 peer. Mixed v0.2.0/v0.3.0 components retain read-only mail. Commands require all v0.3.0 components |
 | Worker bundle | Local API v0.1.0, protocol 1.0, manifest format 1 |
 | Settings and pairing | Private native credential is reused. Extension preferences live in the separate `mailSettingsV1` storage key |
 
@@ -157,6 +180,7 @@ a Thunderbird restart. Lookups reflect the latest cached selection.
 ```sh
 make lint test
 make package DEST=dist
+make release
 make integration ENGINE=local-api
 make diagnose
 ```
@@ -222,8 +246,8 @@ in Config Editor. Preserve the package defaults during verification.
 In the development sandbox, `snap run thunderbird --version` failed at
 `snap-confine` with “has elevated permissions and is not confined but
 should be.” Session D-Bus and socket bind/connect attempts were also denied
-with `Operation not permitted`. The Snap's actual Native Messaging result
-and standalone fallback remain unverified.
+with `Operation not permitted`. The existing v0.2.0 bridge was verified by the operator. Repeat the checks
+below for v0.3.0 in the host desktop session.
 
 If the desktop test establishes a Snap-specific launch blocker, download
 Mozilla's Linux tarball, extract it into a separate user-owned directory,
@@ -252,6 +276,8 @@ directories. It covers registration, both HTTP endpoints, authorization,
 response validation, engine restart and restart of a synthetic Thunderbird
 stdio client. CI needs `LOCAL_API_SDK_READ_TOKEN` and
 `LOCAL_API_ENGINE_READ_TOKEN` with read access to the private checkouts.
+The publishing job also needs the protected release environment described in
+[Installation and updates](docs/updates.md).
 
 - [Integration architecture](docs/integration.md)
 - [Local API engine](https://github.com/knittingcode/local-api)
