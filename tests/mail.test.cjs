@@ -44,7 +44,7 @@ function fixture() {
   const navigator = { onLine: true };
   const context = vm.createContext({ api, crypto: webcrypto, TextEncoder, setTimeout, clearTimeout, navigator });
   const mail = vm.runInContext(fs.readFileSync("extension/mail.js", "utf8") + "\ncreateMailSync(api);", context);
-  return { mail, api, inbox, sent, msg, navigator, count: value => { count = value; } };
+  return { mail, api, inbox, sent, msg, navigator, context, count: value => { count = value; } };
 }
 
 const config = {
@@ -92,4 +92,62 @@ test("received and updated events are filtered, deduplicated and never replayed"
   const offline = await mail.snapshot();
   assert.equal(offline.offline, true);
   assert.equal(offline.events.length, 0);
+});
+
+test("scoped commands revalidate the message, folder and live permissions", async () => {
+  const { mail, api, msg, inbox, sent } = fixture();
+  const calls = [];
+  let header = msg(3);
+  let granted = false;
+  api.messages.get = async id => { assert.equal(id, 3); return header; };
+  api.messageDisplay = { open: async args => calls.push(["open", args.messageId, args.location]) };
+  api.messages.update = async (id, properties) => calls.push(["update", id, properties.read]);
+  api.permissions = { contains: async args => {
+    assert.equal(args.permissions.join(","), "messagesUpdate");
+    return granted;
+  } };
+  mail.configure(config);
+  mail.connected();
+  const messageId = (await mail.snapshot()).messages[0].id;
+  assert.equal(await mail.execute({ operation: "open", messageId }), "ok");
+  assert.equal(await mail.execute({ operation: "mark_read", messageId }), "permission_required");
+  granted = true;
+  assert.equal(await mail.execute({ operation: "mark_read", messageId }), "ok");
+  header = { ...msg(3), read: true };
+  assert.equal(await mail.execute({ operation: "mark_unread", messageId }), "ok");
+  header = msg(3, sent);
+  assert.equal(await mail.execute({ operation: "open", messageId }), "not_found");
+  header = msg(3, inbox);
+  api.messages.onDeleted.emit();
+  assert.equal(await mail.execute({ operation: "open", messageId }), "not_found");
+  mail.disconnect();
+  assert.equal(await mail.execute({ operation: "open", messageId }), "not_found");
+  assert.deepEqual(calls, [["open", 3, "tab"], ["update", 3, true], ["update", 3, false]]);
+});
+
+test("migration remaps exact folder paths and excludes credential fields", () => {
+  const { context } = fixture();
+  const backup = {
+    version: 1, limit: 20, bridgeToken: "private",
+    accounts: [{ name: "Synthetic", enabled: true, sender: false, subject: true, folders: [
+      { path: "/Inbox", enabled: true, unread: true, recent: true, token: "private" },
+      { path: "/Old", enabled: true, unread: true, recent: false },
+      { path: "/Ambiguous", enabled: true, unread: false, recent: false },
+    ] }],
+  };
+  context.backup = JSON.stringify(backup);
+  const parsed = vm.runInContext("parseMailBackup(backup)", context);
+  assert.equal(parsed.limit, 20);
+  assert.equal(parsed.bridgeToken, undefined);
+  assert.equal(parsed.accounts[0].folders.get("/Inbox").token, undefined);
+  const mapped = vm.runInContext(
+    'remapMailFolders(parseMailBackup(backup).accounts[0].folders, ["/Inbox", "/Ambiguous", "/Ambiguous"])',
+    context,
+  );
+  assert.equal(mapped.folders[0].unread, true);
+  assert.equal(mapped.folders[1], undefined);
+  assert.equal(mapped.unmatched, 2);
+  backup.accounts[0].folders.push(backup.accounts[0].folders[0]);
+  context.backup = JSON.stringify(backup);
+  assert.throws(() => vm.runInContext("parseMailBackup(backup)", context), /invalid_folder/);
 });

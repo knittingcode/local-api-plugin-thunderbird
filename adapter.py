@@ -19,22 +19,12 @@ def relay(source, output, connect):
             reply(error("invalid_message"))
             return
         with connect() as sock:
-            send(sock, {**hello, "adapterVersion": VERSION})
-            response = receive(sock, 3)
-            reply(response)
-            if response.get("type") != "welcome":
+            response = handshake(sock, hello, VERSION)
+            if response.get("code") != "incompatible" or hello["extensionVersion"] != "0.2.0":
+                forward(source, reply, sock, response)
                 return
-            allowed = {"type", "accounts", "mail"} if response.get("mail") == 1 else {"type", "accounts"}
-            while True:
-                message = read_frame(lambda size, _: source.read(size), NATIVE)
-                if message.get("type") != "sync" or not {"type", "accounts"} <= message.keys() <= allowed:
-                    reply(error("invalid_message"))
-                    return
-                send(sock, message)
-                response = receive(sock, 3)
-                reply(response)
-                if response.get("type") == "error" and response.get("code") in ERRORS:
-                    return
+        with connect() as sock:
+            forward(source, reply, sock, handshake(sock, hello, "0.2.0"))
     except EOFError:
         return
     except (OSError, ValueError, RecursionError):
@@ -44,7 +34,37 @@ def relay(source, output, connect):
             pass
 
 
+def handshake(sock, hello, version):
+    send(sock, {**hello, "adapterVersion": version})
+    return receive(sock, 3)
+
+
+def forward(source, reply, sock, response):
+    reply(response)
+    if response.get("type") != "welcome":
+        return
+    allowed = {"type", "accounts", "mail"} if response.get("mail") == 1 else {"type", "accounts"}
+    commands = response.get("commands") == 1
+    while True:
+        message = read_frame(lambda size, _: source.read(size), NATIVE)
+        valid_sync = message.get("type") == "sync" and {"type", "accounts"} <= message.keys() <= allowed
+        valid_result = (commands and message.get("type") == "commandResult"
+                        and message.keys() == {"type", "id", "result"})
+        if not (valid_sync or valid_result or (commands and message == {"type": "poll"})):
+            reply(error("invalid_message"))
+            return
+        send(sock, message)
+        response = receive(sock, 3)
+        reply(response)
+        if response.get("type") == "error" and response.get("code") in ERRORS:
+            return
+
+
 def main():
+    if sys.argv[1:] == ["--version"]:
+        print(VERSION)
+        return
+
     from settings import SOCKET
 
     def connect():

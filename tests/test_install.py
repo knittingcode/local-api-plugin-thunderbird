@@ -77,7 +77,7 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(installer.installed()[0], self.original)
         installer.install(self.destination, SDK, ["mail.messages.read"], True)
         approval, release = installer.installed()
-        self.assertEqual(release, "0.2.0")
+        self.assertEqual(release, "0.3.0")
         self.assertEqual(approval["approved_scopes"], ["accounts.read", "mail.messages.read"])
         self.assertEqual(installer.launcher.read_bytes(), (self.destination / HOST).read_bytes())
         registrations = installer.registrations
@@ -91,7 +91,7 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(installer.token.stat().st_mode & 0o777, 0o600)
 
     def test_failed_upgrade_restores_previous_registration(self):
-        self.installer.fail_release = "0.2.0"
+        self.installer.fail_release = "0.3.0"
         with self.assertRaisesRegex(ValueError, "synthetic readiness failure"):
             self.installer.install(self.destination, SDK, [], True)
         self.assertEqual(self.installer.installed()[0], self.original)
@@ -105,3 +105,13 @@ class InstallTests(unittest.TestCase):
         installer.install(self.destination, SDK, [], False)
         self.assertEqual(installer.launcher.read_bytes(), b"synthetic old adapter")
         self.assertFalse(installer.journal.exists())
+
+    def test_failed_fresh_install_removes_only_new_approval(self):
+        installer = SimulatedEngine(self.root / "fresh")
+        installer.fail_release = "0.3.0"
+        with self.assertRaisesRegex(ValueError, "synthetic readiness failure"):
+            installer.install(self.destination, SDK, ["mail.messages.write"], True)
+        self.assertEqual(installer.installed(), (None, None))
+        self.assertFalse(installer.launcher.exists())
+        self.assertFalse(installer.journal.exists())
+        self.assertTrue(installer.token.is_file())

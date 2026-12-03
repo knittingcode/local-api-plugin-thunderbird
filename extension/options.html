@@ -14,10 +14,18 @@
 <body>
   <h1>Local API Thunderbird settings</h1>
   <p id="connection" role="status"></p>
+  <button id="write" type="button">Allow Thunderbird read-status changes</button>
   <form>
     <label>Maximum recent messages <input id="limit" type="number" min="1" max="50" required></label>
     <div id="accounts"></div>
-    <button>Save settings</button>
+    <details>
+      <summary>Transfer settings to another device</summary>
+      <p>Backups contain account names, folder paths and sharing choices. Pair the new device separately.</p>
+      <button id="export-settings" type="button">Export settings</button>
+      <label>Import settings <input id="settings-file" type="file" accept=".json,application/json"></label>
+      <div id="import-mapping"></div>
+    </details>
+    <button id="save">Save settings</button>
     <p id="result" role="status"></p>
   </form>
   <script src="mail.js"></script>

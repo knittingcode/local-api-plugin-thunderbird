@@ -6,7 +6,9 @@ from io import BytesIO
 from pathlib import Path
 import socket
 import tempfile
-from threading import Thread
+from threading import Event, Thread
+from time import monotonic, sleep
+from types import SimpleNamespace
 import unittest
 from uuid import uuid4
 from zipfile import ZipFile
@@ -77,7 +79,7 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(negotiate(hello | {"protocol": invalid}, TOKEN), "incompatible")
         self.assertEqual(negotiate(hello | {"token": "b" * 64}, TOKEN), "unauthorized")
         self.assertEqual(negotiate(hello | {"adapterVersion": []}, TOKEN), "invalid_message")
-        self.assertEqual(negotiate(hello | {"adapterVersion": "0.3.0"}, TOKEN), "incompatible")
+        self.assertEqual(negotiate(hello | {"adapterVersion": "9.0.0"}, TOKEN), "incompatible")
 
     def exchange(self, messages):
         worker, adapter = socket.socketpair()
@@ -111,6 +113,59 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(status["adapterVersion"], VERSION)
             self.assertIsNotNone(status["lastSuccessfulSynchronization"])
             self.assertEqual(self.bridge.accounts(None, None).status, 503)
+
+    def test_mixed_version_retains_read_only_mail(self):
+        hello = HELLO | {"extensionVersion": "0.2.0"}
+        output = self.exchange([hello, {"type": "sync", "accounts": ACCOUNTS}])
+        self.assertEqual(read(output), {"type": "welcome", "protocol": PROTOCOL, "mail": 1})
+        self.assertTrue(read(output)["available"])
+        request = SimpleNamespace(path={"messageId": "irrelevant"})
+        self.assertEqual(self.bridge.command_handler("open")(request, None).status, 503)
+
+    def test_commands_round_trip_and_reject_unlisted_ids(self):
+        from bridge import receive, send
+        from tests.test_mail import snapshot
+
+        mail = snapshot()
+        self.bridge.commands = {}
+        self.bridge.mail.update(mail, "now", lambda *_: None)
+        request = SimpleNamespace(path={"messageId": "a" * 36}, deadline=monotonic() + 5, cancelled=Event())
+        handler = self.bridge.command_handler("open")
+        self.assertEqual(handler(request, None).status, 404)
+        request.path["messageId"] = mail["messages"][0]["id"]
+        worker, adapter = socket.socketpair()
+        def serve():
+            with Stream(worker) as peer:
+                try:
+                    self.bridge.session(peer, TOKEN)
+                except EOFError:
+                    pass
+
+        session = Thread(target=serve, daemon=True)
+        session.start()
+        with Stream(adapter) as peer:
+            send(peer, HELLO | {"extensionVersion": VERSION, "adapterVersion": VERSION})
+            self.assertEqual(receive(peer, 1)["commands"], 1)
+            summaries = [{"id": account, "type": "imap"} for account in mail["accounts"]]
+            send(peer, {"type": "sync", "accounts": summaries, "mail": mail})
+            self.assertTrue(receive(peer, 1)["available"])
+            for result, status in (("ok", 204), ("permission_required", 403), ("not_found", 404)):
+                replies = []
+                thread = Thread(target=lambda: replies.append(handler(request, None)), daemon=True)
+                thread.start()
+                for _ in range(20):
+                    send(peer, {"type": "poll"})
+                    answer = receive(peer, 1)
+                    if "command" in answer:
+                        break
+                    sleep(0.01)
+                command = answer["command"]
+                self.assertEqual(command["messageId"], request.path["messageId"])
+                send(peer, {"type": "commandResult", "id": command["id"], "result": result})
+                self.assertEqual(receive(peer, 1), {"type": "commandAcknowledged"})
+                thread.join(1)
+                self.assertEqual(replies[0].status, status)
+        session.join(1)
 
     def test_connection_failure(self):
         def connect():

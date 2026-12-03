@@ -17,6 +17,9 @@ function startBridge(api) {
   let backoff = 1000;
   let lastSync = null;
   let mailEnabled = false;
+  let compatibilityVersion;
+  let adapterVersion;
+  let availableVersion;
   const mail = typeof createMailSync === "function" ? createMailSync(api) : null;
 
   function reset() {
@@ -37,6 +40,7 @@ function startBridge(api) {
     if (reason === "unauthorized" || reason === "incompatible") {
       return;
     }
+    compatibilityVersion = undefined;
     retry = setTimeout(connect, backoff * (1 + Math.random() / 4));
     backoff = Math.min(30000, backoff * 2);
   }
@@ -49,11 +53,11 @@ function startBridge(api) {
     }
   }
 
-  async function synchronize(current) {
-    timeout = setTimeout(() => failed("synchronization_timeout"), 6500);
+  async function snapshot() {
     let accounts = null;
     try {
-      const listed = await api.accounts.list(false);
+      const listing = api.accounts.list(false);
+      const listed = await (mail ? within(listing, Date.now() + 1000) : listing);
       if (listed.length <= 128) {
         accounts = listed.map(({ id, type }) => ({ id, type }));
       }
@@ -68,7 +72,7 @@ function startBridge(api) {
         message.mail = null;
       }
     }
-    if (port === current) send(current, message);
+    return message;
   }
 
   function connect() {
@@ -82,14 +86,34 @@ function startBridge(api) {
       port = current;
       let welcomed = false;
       let awaitingSync = false;
+      let awaitingCommand = false;
+      let commands = false;
+      let collecting = false;
+      let prepared;
+      let collectAfter = 0;
       current.onDisconnect.addListener(() => {
         if (port === current) {
           failed("native_host_disconnected");
         }
       });
-      function sync() {
+      async function sync() {
         awaitingSync = true;
-        void synchronize(current);
+        timeout = setTimeout(() => failed("synchronization_timeout"), 6500);
+        if (!commands) {
+          const message = await snapshot();
+          if (port === current) send(current, message);
+          return;
+        }
+        if (!collecting && Date.now() >= collectAfter) {
+          collecting = true;
+          void snapshot().then(message => {
+            prepared = message;
+            collectAfter = Date.now() + 2500;
+            collecting = false;
+          });
+        }
+        send(current, prepared ?? { type: "poll" });
+        prepared = undefined;
       }
 
       current.onMessage.addListener((message) => {
@@ -98,19 +122,43 @@ function startBridge(api) {
         }
         clearTimeout(timeout);
         if (message?.type === "error" && knownErrors.has(message.code)) {
-          failed(message.code);
+          if (message.code === "incompatible" && !compatibilityVersion && mail) {
+            compatibilityVersion = "0.2.0";
+            reset();
+            connect();
+          } else {
+            failed(message.code);
+          }
         } else if (!welcomed && message?.type === "welcome" && message.protocol === PROTOCOL) {
           welcomed = true;
           mailEnabled = Boolean(mail && message.mail === 1);
+          commands = mailEnabled && message.commands === 1;
+          adapterVersion = commands ? api.runtime.getManifest().version : undefined;
           if (mailEnabled) mail.connected();
           sync();
         } else if (awaitingSync && message?.type === "synced" && typeof message.available === "boolean") {
           awaitingSync = false;
           state = message.available ? "connected" : "degraded";
-          detail = message.available ? "" : "account_snapshot_unavailable";
-          if (message.mailAvailable ?? message.available) lastSync = new Date().toISOString();
+          if (!message.poll) {
+            detail = !message.available ? "account_snapshot_unavailable"
+              : message.mailAvailable === false ? "mail_snapshot_unavailable_or_offline" : "";
+          }
+          if (!message.poll && (message.mailAvailable ?? message.available)) lastSync = new Date().toISOString();
           backoff = 1000;
-          nextSync = setTimeout(sync, 3000);
+          if (!message.poll) availableVersion = message.availableVersion;
+          if (commands && message.command) {
+            awaitingCommand = true;
+            const { id } = message.command;
+            timeout = setTimeout(() => failed("command_timeout"), 2500);
+            void mail.execute(message.command).then(result => {
+              if (port === current) send(current, { type: "commandResult", id, result });
+            });
+          } else {
+            nextSync = setTimeout(sync, commands ? 400 : 3000);
+          }
+        } else if (awaitingCommand && message?.type === "commandAcknowledged") {
+          awaitingCommand = false;
+          nextSync = setTimeout(sync, 0);
         } else {
           failed("invalid_message");
         }
@@ -119,7 +167,7 @@ function startBridge(api) {
       send(current, {
         type: "hello",
         protocol: PROTOCOL,
-        extensionVersion: api.runtime.getManifest().version,
+        extensionVersion: compatibilityVersion || api.runtime.getManifest().version,
         token,
       });
     } catch {
@@ -143,6 +191,7 @@ function startBridge(api) {
       await api.storage.local.set({ bridgeToken: message.token });
       reset();
       token = message.token;
+      compatibilityVersion = undefined;
       backoff = 1000;
       connect();
     }
@@ -152,7 +201,7 @@ function startBridge(api) {
       mail.configure(stored[MAIL_KEY]);
       connect();
     }
-    return { state, detail, lastSync, mailEnabled };
+    return { state, detail, lastSync, mailEnabled, adapterVersion, availableVersion };
   });
 }
 

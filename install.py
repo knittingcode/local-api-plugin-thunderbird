@@ -77,6 +77,7 @@ class Installer:
         self.launcher = self.state / HOST
         self.host = home / ".mozilla/native-messaging-hosts" / f"{HOST}.json"
         self.approval = config / "local-api/plugins/thunderbird"
+        self.engine_lock = config / "local-api/settings.lock"
         self.bundles = data / "local-api/bundles"
         self.engine = engine
         self.journal = self.state / "update-pending.json"
@@ -145,8 +146,18 @@ class Installer:
             self.register(self.bundle_path(approval), approval["approved_scopes"], approval["alias"])
             if not approval["enabled"]:
                 self.cli("plugins", "disable", "thunderbird")
-        elif not approval and current and current["enabled"]:
-            self.cli("plugins", "disable", "thunderbird")
+        elif not approval and current:
+            # Engine 0.1 has no remove command. Undo only a new registration,
+            # under the same settings lock taken by the engine's install CLI.
+            flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(self.engine_lock, flags, 0o600), "r+") as lock:
+                metadata = os.fstat(lock.fileno())
+                if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
+                        or stat.S_IMODE(metadata.st_mode) != 0o600):
+                    raise ValueError("Invalid Local API settings lock")
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.approval.unlink(missing_ok=True)
+                fsync_dir(self.approval.parent)
         for key, path, mode in (("adapter", self.launcher, 0o700), ("host", self.host, 0o600)):
             data = record[key]
             if data is None:
@@ -164,7 +175,7 @@ class Installer:
             fsync_dir(self.state)
             print("Recovered an interrupted native update.")
 
-    def install(self, destination, sdk, selected, approve):
+    def install(self, destination, sdk, selected, approve, version=VERSION, expected_release=None):
         with self.lock():
             self.recover()
             engine_version = self.cli("--version").strip()
@@ -172,12 +183,12 @@ class Installer:
                 raise ValueError(f"Unsupported engine version: {engine_version}")
             approval, release = self.installed()
             print(f"Installed worker version: {release or 'none'}")
-            if release not in (None, "0.1.0", VERSION):
-                raise ValueError("Unsupported installed Thunderbird plugin release")
+            if expected_release is not None and (release or "") != expected_release:
+                raise ValueError("Installed version changed during staging; run the check again")
             private_dir(self.runtime)
             ensure_token(self.token)
             if destination.exists():
-                validate_package(destination)
+                validate_package(destination, version)
             else:
                 build(destination, sdk, self.runtime, self.token)
             # Built settings are specific to this desktop session.
@@ -193,6 +204,9 @@ class Installer:
 
             existing = set(approval["approved_scopes"]) if approval else set()
             scopes = existing | set(selected)
+            permissions = json.loads((destination / "bundle/plugin.json").read_bytes())["permissions"]
+            if not scopes <= permissions.keys():
+                raise ValueError("Release requires review of existing scope approvals")
             alias = approval["alias"] if approval else True
             enabled = approval["enabled"] if approval else True
             self.host.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -216,17 +230,22 @@ class Installer:
                         self.cli("plugins", "disable", "thunderbird")
                     atomic_write(self.launcher, native, 0o700)
                     atomic_write(self.host, (json.dumps(manifest, indent=2) + "\n").encode(), 0o600)
-                    self.wait_ready(VERSION, enabled)
+                    adapter = subprocess.run([self.launcher, "--version"], check=True,
+                                             capture_output=True, text=True, timeout=5)
+                    if adapter.stdout.strip() != version:
+                        raise ValueError("Native adapter reported an unexpected version")
+                    self.wait_ready(version, enabled)
                 except (OSError, ValueError, subprocess.SubprocessError):
                     self.recover()
                     raise
-                if release != VERSION or optional_bytes(self.previous) is None:
-                    atomic_write(self.previous, json.dumps(record).encode(), 0o600)
-                self.journal.unlink()
+                if release != version or optional_bytes(self.previous) is None:
+                    self.journal.replace(self.previous)
+                else:
+                    self.journal.unlink()
                 fsync_dir(self.state)
             else:
-                self.wait_ready(VERSION, enabled)
-            print("Native components installed. Install the v0.2.0 XPI over the existing add-on if needed.")
+                self.wait_ready(version, enabled)
+            print(f"Native components installed. Install the v{version} XPI over the existing add-on if needed.")
 
     def rollback(self):
         with self.lock():

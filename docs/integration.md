@@ -16,7 +16,7 @@ Native Messaging, reading accounts and message metadata, and local storage.
 
 The adapter converts Mozilla's native-endian, 32-bit stdio frames into
 big-endian frames on the Unix socket. Both legs carry UTF-8 JSON with a
-256 KiB limit for v0.2.0. Legacy account-only payloads fit the original 64 KiB limit. The Thunderbird-facing and worker-facing sides use a fixed
+256 KiB limit for mail snapshots. Legacy account-only payloads fit the original 64 KiB limit. The Thunderbird-facing and worker-facing sides use a fixed
 version-1 handshake and a single outstanding synchronization request. The
 adapter adds its own version to the handshake. Browser stdout is reserved
 for protocol frames. [Mozilla Native Messaging](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_messaging)
@@ -30,8 +30,7 @@ for explicit enrollment. One-time pairing and credential rotation are
 future work. The native host allowlist and bridge credential grant access
 to the bridge. Local API approvals and HTTP credentials are separate.
 
-The extension takes an initial snapshot after negotiation and refreshes it
-three seconds after each acknowledgement. Failures close the port and
+The extension takes an initial snapshot after negotiation and refreshes it every few seconds. Failures close the port and
 schedule exponential backoff with jitter. An incompatible protocol or
 rejected credential needs an operator to reconnect using the popup. Each
 new connection negotiates afresh. The worker bounds handshake and frame
@@ -58,7 +57,11 @@ adds the `/thunderbird` alias when approved by the operator.
   [Thunderbird accounts API](https://webextension-api.thunderbird.net/en/mv2/accounts.html)
 
 The version-1 welcome includes `mail: 1` when all components support
-v0.2.0. The optional `mail` field of `sync` carries a validated account,
+mail snapshots. When the three v0.3.0 components negotiate `commands: 1`,
+the extension polls independently of the snapshot collector. The worker
+dispatches one deadline-bound command at a time and waits for its result.
+The extension checks the ID, folder, and optional write permission again
+before it acts. A disconnect discards undispatched commands. The optional `mail` field of `sync` carries a validated account,
 folder, message and event snapshot. The nullable field marks an unavailable
 snapshot. The adapter forwards it only after negotiating this capability.
 v0.1.0 components continue to exchange the original account-only frames.

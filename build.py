@@ -16,6 +16,8 @@ HOST = "com.knittingcode.local_api_thunderbird"
 
 
 SCOPES = {
+    "mail.messages.open": "Open selected messages in Thunderbird",
+    "mail.messages.write": "Change read status of selected messages",
     "accounts.read": "Read Thunderbird connection status and account summaries",
     "mail.folders.read": "Read folder names and counts for opted-in accounts",
     "mail.messages.read": "Read unread totals and opted-in message metadata",
@@ -36,23 +38,30 @@ def archive_files(target, source, interpreter=None):
         target.chmod(0o700)
 
 
-def validate_package(destination):
+def validate_package(destination, version=VERSION):
     bundle = destination / "bundle"
     manifest = json.loads((bundle / "plugin.json").read_bytes())
     contract = bundle / "openapi.json"
-    if (manifest["release"] != VERSION or manifest["wireVersions"] != ["1.0"]
+    if (manifest["release"] != version or manifest["wireVersions"] != ["1.0"]
+            or manifest["pluginId"] != "thunderbird" or manifest["manifestVersion"] != 1
+            or manifest["executable"] != "bin/thunderbird" or manifest["contract"]["path"] != "openapi.json"
             or hashlib.sha256(contract.read_bytes()).hexdigest() != manifest["contract"]["sha256"]):
         raise ValueError("Invalid bundle manifest or contract digest")
     for path in (destination / HOST, bundle / "bin/thunderbird",
                  destination / "local-api-thunderbird.xpi"):
         with ZipFile(path) as archive:
-            if archive.testzip() is not None:
+            members = archive.infolist()
+            if (sum(item.file_size for item in members) > 8 * 1024 * 1024
+                    or len({item.filename for item in members}) != len(members)
+                    or archive.testzip() is not None):
                 raise ValueError(f"Corrupt archive: {path.name}")
             if path.suffix == ".xpi":
                 extension = json.loads(archive.read("manifest.json"))
-                if (extension["version"] != VERSION or extension["manifest_version"] != 2
+                if (extension["version"] != version or extension["manifest_version"] != 2
                         or extension["browser_specific_settings"]["gecko"]["id"]
                         != "local-api-thunderbird@knittingcode"
+                        or extension["browser_specific_settings"]["gecko"].get("strict_min_version") != "140.0"
+                        or set(extension.get("optional_permissions", ())) != {"messagesUpdate"}
                         or set(extension["permissions"]) != {"accountsRead", "messagesRead", "nativeMessaging", "storage"}):
                     raise ValueError("Invalid extension manifest")
                 for name in (*extension["background"]["scripts"], extension["options_ui"]["page"],

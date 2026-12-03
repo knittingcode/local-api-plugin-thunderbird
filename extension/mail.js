@@ -24,6 +24,38 @@ function mailSettings(value) {
   };
 }
 
+function parseMailBackup(text) {
+  const backup = JSON.parse(text);
+  if (backup?.version !== 1 || !Number.isInteger(backup.limit) || backup.limit < 1 || backup.limit > 50
+      || !Array.isArray(backup.accounts) || backup.accounts.length > 128) {
+    throw new Error("invalid_backup");
+  }
+  const accounts = backup.accounts.map(source => {
+    if (typeof source?.name !== "string" || !Array.isArray(source.folders)
+        || !["enabled", "sender", "subject"].every(key => typeof source[key] === "boolean")) {
+      throw new Error("invalid_account");
+    }
+    const folders = new Map();
+    for (const folder of source.folders) {
+      if (typeof folder?.path !== "string" || folders.has(folder.path)
+          || !["enabled", "unread", "recent"].every(key => typeof folder[key] === "boolean")) {
+        throw new Error("invalid_folder");
+      }
+      folders.set(folder.path, { enabled: folder.enabled, unread: folder.unread, recent: folder.recent });
+    }
+    return { name: source.name, enabled: source.enabled, sender: source.sender, subject: source.subject, folders };
+  });
+  return { limit: backup.limit, accounts };
+}
+
+function remapMailFolders(source, targets) {
+  const counts = new Map();
+  for (const path of targets) counts.set(path, (counts.get(path) ?? 0) + 1);
+  const folders = targets.map(path => counts.get(path) === 1 ? source.get(path) : undefined);
+  const unmatched = [...source].filter(([path, value]) => value.enabled && counts.get(path) !== 1).length;
+  return { folders, unmatched };
+}
+
 function selection(settings, folder) {
   const account = Object.hasOwn(settings.accounts, folder.accountId)
     ? settings.accounts[folder.accountId] : undefined;
@@ -102,7 +134,10 @@ function createMailSync(api) {
   let received = new Set();
   let accepting = false;
   let eventGeneration = 0;
+  let lifecycle = 0;
   const counts = new Map();
+  const ids = new Map();
+  const targets = new Map();
 
   function record(topic, message, folder = message.folder) {
     if (!accepting || !folder || typeof message.read !== "boolean" || !selection(settings, folder)) return;
@@ -145,7 +180,13 @@ function createMailSync(api) {
   for (const event of [api.messages.onMoved, api.messages.onDeleted, api.messages.onCopied,
     api.folders.onCreated, api.folders.onDeleted, api.folders.onMoved, api.folders.onRenamed,
     api.folders.onUpdated]) {
-    event.addListener(() => { dirty = true; cache = undefined; counts.clear(); });
+    event.addListener(() => {
+      lifecycle++;
+      dirty = true;
+      cache = undefined;
+      counts.clear();
+      targets.clear();
+    });
   }
 
   api.folders.onFolderInfoChanged.addListener((folder, changes) => {
@@ -169,13 +210,13 @@ function createMailSync(api) {
     return null;
   }
 
-  const ids = new Map();
   function messageId(message) {
-    if (!ids.has(message.id)) {
-      ids.set(message.id, crypto.randomUUID());
+    const key = JSON.stringify([message.id, message.folder?.id]);
+    if (!ids.has(key)) {
+      ids.set(key, crypto.randomUUID());
       if (ids.size > 4096) ids.delete(ids.keys().next().value);
     }
-    return ids.get(message.id);
+    return ids.get(key);
   }
 
   function summarize(message, folder, folderId) {
@@ -200,10 +241,50 @@ function createMailSync(api) {
       accepting = false;
       eventGeneration++;
       pending.clear();
+      targets.clear();
+      counts.clear();
+      dirty = true;
     },
     connected() { accepting = true; },
+    async execute(command) {
+      const target = targets.get(command.messageId);
+      if (!target || !accepting) return "not_found";
+      const lease = eventGeneration;
+      const deadline = Date.now() + 1800;
+      let message;
+      try {
+        message = await within(api.messages.get(target.id), deadline);
+      } catch {
+        return "not_found";
+      }
+      const current = () => accepting && lease === eventGeneration && targets.get(command.messageId) === target
+        && message?.folder?.id === target.folder.id && message.folder.accountId === target.folder.accountId
+        && selection(settings, message.folder)?.recent;
+      if (!current()) return "not_found";
+      try {
+        if (command.operation === "open") {
+          await within(api.messageDisplay.open({ messageId: message.id, location: "tab", active: true }), deadline);
+        } else if (["mark_read", "mark_unread"].includes(command.operation)) {
+          if (!await within(api.permissions.contains({ permissions: ["messagesUpdate"] }), deadline)) {
+            return "permission_required";
+          }
+          if (!current()) return "not_found";
+          const read = command.operation === "mark_read";
+          if (message.read !== read) await within(api.messages.update(message.id, { read }), deadline);
+          dirty = true;
+          counts.delete(message.folder.id);
+        } else {
+          return "mail_unavailable";
+        }
+        return "ok";
+      } catch {
+        return "mail_unavailable";
+      }
+    },
     async snapshot() {
       const revision = generation;
+      const lease = eventGeneration;
+      const revisionOfFolders = lifecycle;
       const deadline = Date.now() + 4500;
       const online = () => typeof navigator === "undefined" || navigator.onLine;
       const enabledIds = Object.keys(settings.accounts).filter(id => settings.accounts[id].enabled);
@@ -233,14 +314,19 @@ function createMailSync(api) {
       if (dirty || cache?.signature !== signature || Date.now() - cache.at > 30000) {
         dirty = false;
         const result = await recentHeaders(api, selectedRecent, Math.min(deadline, Date.now() + 2300));
-        if (revision !== generation) return null;
+        if (revision !== generation || lease !== eventGeneration || revisionOfFolders !== lifecycle) return null;
         cache = { ...result, signature, at: Date.now() };
       }
-      if (!cache || revision !== generation) return null;
+      if (!cache || revision !== generation || lease !== eventGeneration || revisionOfFolders !== lifecycle) return null;
+      targets.clear();
       const messages = cache.headers.filter(message => message.folder && keys.has(message.folder.id)
           && selection(settings, message.folder)?.recent)
         .filter(message => typeof message.read === "boolean" && Number.isFinite(+message.date))
-        .slice(0, settings.limit).map(message => summarize(message, message.folder, keys.get(message.folder.id)));
+        .slice(0, settings.limit).map(message => {
+          const summary = summarize(message, message.folder, keys.get(message.folder.id));
+          targets.set(summary.id, message);
+          return summary;
+        });
       const events = [];
       for (const [key, event] of pending) {
         pending.delete(key);

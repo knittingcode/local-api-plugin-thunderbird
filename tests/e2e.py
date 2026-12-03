@@ -1,5 +1,6 @@
 """Real engine and adapter test with a synthetic Thunderbird stdio client."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import http.client
 import json
@@ -75,7 +76,8 @@ def run(binary, sdk, root):
 
     approved = subprocess.run(
         [binary, "plugins", "install", out / "bundle", "--alias", "--scope", "accounts.read",
-         "--scope", "mail.messages.read", "--scope", "mail.events.read"],
+         "--scope", "mail.messages.read", "--scope", "mail.events.read",
+         "--scope", "mail.messages.open", "--scope", "mail.messages.write"],
         env=env, check=True, capture_output=True, text=True,
     )
     assert "Approved and enabled thunderbird" in approved.stdout
@@ -87,11 +89,13 @@ def run(binary, sdk, root):
 
     credential = (root / "config/local-api/read.token").read_text().strip()
 
-    def get(path, authenticated=True):
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    write_credential = (root / "config/local-api/write.token").read_text().strip()
+
+    def get(path, authenticated=True, method="GET", grant=credential):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         try:
-            headers = {"Authorization": f"Bearer {credential}"} if authenticated else {}
-            conn.request("GET", path, headers=headers)
+            headers = {"Authorization": f"Bearer {grant}"} if authenticated else {}
+            conn.request(method, path, headers=headers)
             response = conn.getresponse()
             raw = response.read()
             return response.status, json.loads(raw) if raw else None
@@ -157,12 +161,26 @@ def run(binary, sdk, root):
             mail["accounts"] = ["account1"]
             assert exchange(adapter, {
                 "type": "hello", "protocol": PROTOCOL, "extensionVersion": VERSION, "token": TOKEN,
-            }) == {"type": "welcome", "protocol": PROTOCOL, "mail": 1}
+            }) == {"type": "welcome", "protocol": PROTOCOL, "mail": 1, "commands": 1}
             assert exchange(adapter, {"type": "sync", "accounts": [ACCOUNT], "mail": mail})["mailAvailable"]
             assert get("/thunderbird/messages/unread")[1]["total"] == 2
             assert get("/thunderbird/messages/recent?limit=1")[1]["messages"] == mail["messages"]
             assert get("/thunderbird/messages/id/" + mail["messages"][0]["id"])[0] == 200
             assert get("/thunderbird/accounts/account1/folders")[0] == 403
+            path = "/thunderbird/messages/" + mail["messages"][0]["id"]
+            assert get(path + "/open", method="POST")[0] == 403
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                for route, operation, result, status in (
+                    ("open", "open", "ok", 204),
+                    ("mark-read", "mark_read", "permission_required", 403),
+                    ("mark-unread", "mark_unread", "ok", 204),
+                ):
+                    response = pool.submit(get, path + "/" + route, True, "POST", write_credential)
+                    command = wait_for(lambda: exchange(adapter, {"type": "poll"}).get("command"))
+                    assert command["operation"] == operation
+                    assert exchange(adapter, {"type": "commandResult", "id": command["id"],
+                                              "result": result}) == {"type": "commandAcknowledged"}
+                    assert response.result()[0] == status
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
             try:
                 conn.request("GET", "/api/v1/events?topic=thunderbird%2Fmessage.received.v1",

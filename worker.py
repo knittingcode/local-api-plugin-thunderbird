@@ -4,20 +4,26 @@ from datetime import datetime, timezone
 import fcntl
 import hashlib
 import hmac
+import json
+import re
 from importlib.resources import files
 import os
 from pathlib import Path
 import socket
 import stat
 import struct
-from threading import Lock, Thread
+from time import monotonic
+from threading import Event, Lock, Thread
+from uuid import uuid4
 
 from bridge import PROTOCOL, VERSION, error, receive, send, valid_accounts, valid_token, valid_version
 from local_api_sdk import DescriptorChannel, Response, run_worker
 from event_channel import EventChannel
-from mail_data import MailData, TOPICS, valid_mail
+from mail_data import MailData, TOPICS, valid_mail, identifier, MESSAGE
 
-SUPPORTED = {"0.1.0", VERSION}
+SUPPORTED = {"0.1.0", "0.2.0", VERSION}
+COMMANDS = ("open", "mark_read", "mark_unread")
+COMMAND_STATUS = {"ok": 204, "not_found": 404, "permission_required": 403, "mail_unavailable": 503}
 
 
 def negotiate(message, token):
@@ -37,7 +43,7 @@ def negotiate(message, token):
 
 
 class Bridge:
-    def __init__(self, publish=lambda *_: None):
+    def __init__(self, publish=lambda *_: None, update_status=None):
         self.lock = Lock()
         self.extension_version = None
         self.adapter_version = None
@@ -46,6 +52,8 @@ class Bridge:
         self.snapshot = None
         self.mail = MailData()
         self.publish = publish
+        self.update_status = update_status
+        self.commands = None
 
     def transition(self, state):
         if state != self.state:
@@ -57,6 +65,52 @@ class Bridge:
             with self.lock:
                 return self.mail.read(operation, request)
         return read
+
+    def command_handler(self, operation):
+        def execute(request, publish):
+            done = Event()
+            key = str(uuid4())
+            message_id = request.path["messageId"]
+            with self.lock:
+                if (self.commands is None or self.commands or not self.mail.snapshot
+                        or self.mail.freshness() in ("offline", "stale")):
+                    return Response(503, {"code": "mail_unavailable"})
+                if not identifier(message_id, MESSAGE) or not any(
+                    item["id"] == message_id for item in self.mail.snapshot["messages"]
+                ):
+                    return Response(404, {"code": "not_found"})
+                task = {"command": {"id": key, "operation": operation, "messageId": message_id},
+                        "done": done, "sent": False, "result": "mail_unavailable",
+                        "deadline": min(request.deadline - 0.1, monotonic() + 3.5),
+                        "cancelled": request.cancelled}
+                self.commands[key] = task
+            done.wait(max(0, task["deadline"] - monotonic()))
+            with self.lock:
+                if self.commands is not None:
+                    self.commands.pop(key, None)
+                result = task["result"]
+            return Response(204) if result == "ok" else Response(COMMAND_STATUS[result], {"code": result})
+        return execute
+
+    def append_command(self, reply):
+        with self.lock:
+            task = next(iter(self.commands.values()), None)
+            if (task and not task["sent"] and not task["cancelled"].is_set()
+                    and monotonic() + 2 < task["deadline"]
+                    and self.mail.snapshot and self.mail.freshness() == "local"):
+                task["sent"] = True
+                reply["command"] = task["command"]
+
+    def available_version(self):
+        if self.update_status is not None:
+            try:
+                with self.update_status.open("rb") as stream:
+                    version = json.loads(stream.read(4096)).get("available")
+                if isinstance(version, str) and re.fullmatch(r"[0-9]{1,6}(\.[0-9]{1,6}){2}", version):
+                    return version
+            except (OSError, ValueError, AttributeError):
+                pass
+        return None
 
     def status(self, request, publish):
         with self.lock:
@@ -87,13 +141,39 @@ class Bridge:
                 self.extension_version = hello["extensionVersion"]
                 self.adapter_version = hello["adapterVersion"]
                 self.transition("connecting")
-            mail_enabled = self.extension_version == self.adapter_version == VERSION
+            mail_enabled = all(value in ("0.2.0", VERSION)
+                               for value in (self.extension_version, self.adapter_version))
+            command_enabled = self.extension_version == self.adapter_version == VERSION
+            if command_enabled:
+                with self.lock:
+                    self.commands = {}
             welcome = {"type": "welcome", "protocol": PROTOCOL}
             if mail_enabled:
                 welcome["mail"] = 1
+            if command_enabled:
+                welcome["commands"] = 1
             send(peer, welcome)
             while True:
                 message = receive(peer, 15)
+                if command_enabled and message.get("type") == "commandResult":
+                    result = message.get("result")
+                    key = message.get("id")
+                    if (message.keys() != {"type", "result", "id"} or not isinstance(result, str)
+                            or result not in COMMAND_STATUS or not identifier(key, MESSAGE)):
+                        send(peer, error("invalid_message"))
+                        return
+                    with self.lock:
+                        task = self.commands.get(key)
+                        if task and task["sent"]:
+                            task["result"] = result
+                            task["done"].set()
+                    send(peer, {"type": "commandAcknowledged"})
+                    continue
+                if command_enabled and message == {"type": "poll"}:
+                    reply = {"type": "synced", "available": self.snapshot is not None, "poll": True}
+                    self.append_command(reply)
+                    send(peer, reply)
+                    continue
                 allowed = {"type", "accounts", "mail"} if mail_enabled else {"type", "accounts"}
                 if not {"type", "accounts"} <= message.keys() <= allowed or message["type"] != "sync":
                     send(peer, error("invalid_message"))
@@ -115,10 +195,17 @@ class Bridge:
                 reply = {"type": "synced", "available": accounts is not None}
                 if "mail" in message:
                     reply["mailAvailable"] = snapshot is not None and not snapshot["offline"]
+                if command_enabled:
+                    self.append_command(reply)
+                    reply["availableVersion"] = self.available_version()
                 send(peer, reply)
         finally:
             if authenticated:
                 with self.lock:
+                    if self.commands is not None:
+                        for task in self.commands.values():
+                            task["done"].set()
+                    self.commands = None
                     self.snapshot = None
                     self.mail.clear()
                     self.transition("disconnected")
@@ -155,7 +242,7 @@ def main():
     from settings import SOCKET, TOKEN_FILE
 
     channel = EventChannel(DescriptorChannel())
-    bridge = Bridge(channel.publish)
+    bridge = Bridge(channel.publish, Path(TOKEN_FILE).with_name("update-status.json"))
     socket_path = Path(SOCKET)
     directory = socket_path.parent
     directory.mkdir(mode=0o700, exist_ok=True)
@@ -176,7 +263,7 @@ def main():
                 contract_sha256=hashlib.sha256(contract).hexdigest(),
                 handlers={"status": bridge.status, "accounts": bridge.accounts, **{
                     name: bridge.mail_handler(name) for name in ("folders", "message", "recent", "unread")
-                }},
+                }, **{name: bridge.command_handler(name) for name in COMMANDS}},
                 topics=TOPICS,
             )
         finally:

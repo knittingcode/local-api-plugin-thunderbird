@@ -5,7 +5,7 @@ import re
 import struct
 from time import monotonic
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 PROTOCOL = 1
 LIMIT = 256 * 1024
 NATIVE = struct.Struct("=I")
