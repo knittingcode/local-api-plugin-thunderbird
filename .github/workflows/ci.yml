@@ -58,7 +58,7 @@ jobs:
           (cd release-dist && sha256sum --check --strict SHA256SUMS)
           python3 release.py "$RUNNER_TEMP/rebuild" --sdk ../local-api-sdk --source-commit "$GITHUB_SHA"
           diff -r release-dist "$RUNNER_TEMP/rebuild"
-      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: thunderbird-distribution
           path: local-api-plugin-thunderbird/release-dist/
@@ -105,7 +105,7 @@ jobs:
             echo "Updater accepted a tampered release manifest" >&2
             exit 1
           fi
-      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: thunderbird-signed-distribution
           path: distribution/
