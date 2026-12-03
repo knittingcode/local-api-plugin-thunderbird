@@ -122,6 +122,36 @@ class BridgeTests(unittest.TestCase):
         request = SimpleNamespace(path={"messageId": "irrelevant"})
         self.assertEqual(self.bridge.command_handler("open")(request, None).status, 503)
 
+    def test_new_adapter_can_negotiate_with_v02_worker(self):
+        from bridge import error, receive, send
+
+        pairs = [socket.socketpair(), socket.socketpair()]
+
+        def legacy():
+            for (worker, _), expected in zip(pairs, (VERSION, "0.2.0"), strict=True):
+                with Stream(worker) as peer:
+                    hello = receive(peer, 1)
+                    self.assertEqual(hello["adapterVersion"], expected)
+                    if expected != "0.2.0":
+                        send(peer, error("incompatible"))
+                    else:
+                        send(peer, {"type": "welcome", "protocol": 1, "mail": 1})
+                        self.assertEqual(receive(peer, 1)["accounts"], ACCOUNTS)
+                        send(peer, {"type": "synced", "available": True})
+
+        thread = Thread(target=legacy, daemon=True)
+        thread.start()
+        source = BytesIO(frame(HELLO | {"extensionVersion": "0.2.0"}, NATIVE)
+                         + frame({"type": "sync", "accounts": ACCOUNTS}, NATIVE))
+        output = BytesIO()
+        adapters = iter(Stream(adapter) for _, adapter in pairs)
+        relay(source, output, lambda: next(adapters))
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+        output.seek(0)
+        self.assertEqual(read(output), {"type": "welcome", "protocol": 1, "mail": 1})
+        self.assertEqual(read(output), {"type": "synced", "available": True})
+
     def test_commands_round_trip_and_reject_unlisted_ids(self):
         from bridge import receive, send
         from tests.test_mail import snapshot

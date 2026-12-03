@@ -20,7 +20,7 @@ NATIVE_FILES = (HOST, "bundle/plugin.json", "bundle/openapi.json", "bundle/bin/t
 
 
 def release(destination, sdk):
-    destination.mkdir(parents=True, exist_ok=False)
+    destination.mkdir(mode=0o700, parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         package = root / "package"

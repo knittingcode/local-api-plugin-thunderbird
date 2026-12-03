@@ -271,11 +271,13 @@ class Installer:
 
     def diagnose(self):
         _, release = self.installed()
+        print(f"Local API: {self.cli('--version').strip()}")
         print(f"Worker bundle: {release or 'absent'}")
         print(f"Adapter: {'present' if self.launcher.is_file() else 'absent'}")
         print(f"Native host manifest: {'present' if self.host.is_file() else 'absent'}")
         print(f"Incomplete transaction: {'yes' if self.journal.exists() else 'no'}")
-        print(self.cli("plugins", "inspect", "thunderbird").strip())
+        if release is not None:
+            print(self.cli("plugins", "inspect", "thunderbird").strip())
 
 
 def main():
